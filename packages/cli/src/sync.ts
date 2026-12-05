@@ -24,6 +24,7 @@ export interface IngestEvent {
   feature: string;
   project_id: string;
   session_id?: string;
+  metadata: { source: string; basis: string; tool: string };
   sdk: { name: string; version: string };
 }
 
@@ -32,7 +33,15 @@ export interface EventOptions {
   version: string;
 }
 
-const EVENT_PREFIX: Record<ToolId, string> = { "claude-code": "cc_", codex: "cx_", gemini: "gm_" };
+const EVENT_PREFIX: Record<ToolId, string> = {
+  "claude-code": "cc_", codex: "cx_", gemini: "gm_", opencode: "oc_", goose: "gs_", cline: "cl_",
+  cursor: "cu_", "github-copilot": "gh_", "anthropic-api": "an_", "openai-api": "oa_",
+};
+
+/** How a synced record was measured, stored with it: token counts from a log or export, not a bill. */
+export function basisOf(e: UsageEvent): string {
+  return e.importedFrom ? `import:${e.importedFrom}${e.aggregated ? ":summed" : ""}` : "local-log";
+}
 const MAX_ID = 200; // IngestEvent string id limit
 
 function sha256(s: string): string {
@@ -56,6 +65,7 @@ export function toIngestEvent(e: UsageEvent, o: EventOptions): IngestEvent {
     cache_write_1h_tokens: Math.min(e.cacheWrite1hTokens, e.cacheWriteTokens),
     feature: e.tool,
     project_id: projectId(e.project, o.plainProjectNames),
+    metadata: { source: DEFAULTS.sdkName, basis: basisOf(e), tool: e.tool },
     sdk: { name: DEFAULTS.sdkName, version: o.version },
   };
   if (e.sessionId) ev.session_id = `s_${sha256(`${e.tool}:session:${e.sessionId}`).slice(0, 24)}`;

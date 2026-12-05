@@ -33,6 +33,19 @@ export const DEFAULTS = {
   /** Median requests per session differing by more than this share means the work differs in size. */
   compareWorkShift: 0.25,
   savingsPath: "/api/v1/savings-comparisons/ingest",
+  /** Coverage summary sent after a sync, and the signed-in identity (services/api/app/api/cli.py). */
+  coveragePath: "/api/v1/cli/coverage",
+  whoamiPath: "/api/v1/cli/whoami",
+  /** Sign-in: token file in the state directory, the loopback redirect path, and timings. */
+  authFileName: "auth.json",
+  oauthClientName: "AI Spendbook CLI",
+  oauthCallbackPath: "/callback",
+  loginTimeoutMs: 5 * 60_000,
+  tokenRefreshMarginMs: 60_000,
+  /** Imported usage exports, one file per tool, under the state directory. */
+  importsDirName: "imports",
+  /** `doctor` and the TUI read this far back by default. */
+  doctorSince: "30d",
 } as const;
 
 /**
@@ -62,6 +75,16 @@ export const ENV = {
   claudeConfigDir: "CLAUDE_CONFIG_DIR", // Claude Code's own variable (comma-separated list allowed)
   codexHome: "CODEX_HOME", // Codex CLI's own variable
   geminiHome: "GEMINI_CLI_HOME", // Gemini CLI's home override (holds .gemini)
+  xdgDataHome: "XDG_DATA_HOME", // opencode (every OS) and goose (macOS, Linux)
+  xdgConfigHome: "XDG_CONFIG_HOME",
+  appData: "APPDATA", // Windows roaming application data
+  localAppData: "LOCALAPPDATA",
+  opencodeDb: "OPENCODE_DB", // opencode's database file override
+  goosePathRoot: "GOOSE_PATH_ROOT", // goose's root override (holds data/)
+  clineDir: "CLINE_DIR",
+  clineDataDir: "CLINE_DATA_DIR",
+  clineSessionDir: "CLINE_SESSION_DATA_DIR",
+  continueDir: "CONTINUE_GLOBAL_DIR",
 } as const;
 
 export interface SourcePaths {
@@ -71,6 +94,24 @@ export interface SourcePaths {
   codexHome: string;
   /** Gemini CLI `tmp` directories that hold `<project>/chats/`. */
   geminiTmpDirs: string[];
+  /** opencode data directories (hold opencode*.db and storage/), and an explicit database file. */
+  opencodeDirs: string[];
+  opencodeDb: string | null;
+  /** goose data directories (hold sessions/sessions.db). */
+  gooseDataDirs: string[];
+  /** Cline 4.x session directories (hold <id>/<id>.messages.json). */
+  clineSessionDirs: string[];
+  /** Tools detected by their folders that keep no usable token counts locally. */
+  noTokenTools: NoTokenTool[];
+}
+
+/** A tool that is detected by its folders but stores no per-request token counts that can be read. */
+export interface NoTokenTool {
+  tool: string;
+  name: string;
+  paths: string[];
+  reason: string;
+  howTo: string;
 }
 
 export interface CliConfig {
@@ -87,7 +128,74 @@ function nonEmpty(v: string | undefined): string | null {
   return s ? s : null;
 }
 
-export function sourcePaths(env: Env, home: string): SourcePaths {
+/** The per-user application settings folder of VS Code-style apps on each OS. */
+function appSupport(env: Env, home: string, platform: string): string {
+  if (platform === "darwin") return join(home, "Library", "Application Support");
+  if (platform === "win32") return nonEmpty(env[ENV.appData]) ?? join(home, "AppData", "Roaming");
+  return nonEmpty(env[ENV.xdgConfigHome]) ?? join(home, ".config");
+}
+
+const EDITORS = ["Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf"];
+
+/** Findings of docs/tool-coverage.md for tools without a reader, with how to get their numbers. */
+function noTokenTools(env: Env, home: string, platform: string): NoTokenTool[] {
+  const app = appSupport(env, home, platform);
+  const ext = (id: string) => EDITORS.map((e) => join(app, e, "User", "globalStorage", id));
+  const zed = platform === "darwin" ? join(app, "Zed")
+    : platform === "win32" ? join(nonEmpty(env[ENV.localAppData]) ?? join(home, "AppData", "Local"), "Zed")
+    : join(nonEmpty(env[ENV.xdgDataHome]) ?? join(home, ".local", "share"), "zed");
+  const providerExport = "If it calls your own API key, export that provider's usage report and run: aispendbook import <file>.";
+  return [
+    {
+      tool: "cursor", name: "Cursor", paths: [join(app, "Cursor", "User", "globalStorage")],
+      reason: "its local per-message token fields (state.vscdb tokenCount) are almost always zero; Cursor says they are not a source of truth",
+      howTo: "Export the usage CSV at cursor.com/dashboard (Usage, Export CSV), then run: aispendbook import <file>.",
+    },
+    {
+      tool: "github-copilot", name: "GitHub Copilot (VS Code)", paths: ext("github.copilot-chat"),
+      reason: "chat sessions keep token counts for some requests only (none on cancelled and some agent-mode requests)",
+      howTo: "Download the AI usage report CSV from GitHub billing (AI usage), then run: aispendbook import <file>.",
+    },
+    {
+      tool: "windsurf", name: "Windsurf / Devin Desktop", paths: [join(app, "Windsurf"), join(home, ".codeium", "windsurf")],
+      reason: "no readable per-request token counts are stored locally",
+      howTo: "Token counts are only in the Devin Desktop consumption API, for Enterprise teams billed in dollars; credit plans report credits only.",
+    },
+    {
+      tool: "kiro", name: "Kiro", paths: [join(app, "Kiro"), join(home, ".kiro")],
+      reason: "it bills in credits; its local token counts are its own tokenizer estimates with no model name",
+      howTo: "Kiro's user activity report has credits and messages, not tokens. No token export exists.",
+    },
+    {
+      tool: "antigravity", name: "Google Antigravity",
+      paths: [join(home, ".gemini", "antigravity"), join(home, ".gemini", "antigravity-ide"), join(app, "Antigravity")],
+      reason: "conversations are stored as opaque binary (.pb) files with no readable token counts",
+      howTo: "No official token export was found (checked 2026-12-05).",
+    },
+    {
+      tool: "zed", name: "Zed agent", paths: [join(zed, "threads")],
+      reason: "it stores one running token total per thread and the thread's latest model, not each request",
+      howTo: `${providerExport} Zed-hosted usage is shown on your zed.dev account.`,
+    },
+    {
+      tool: "continue", name: "Continue", paths: [nonEmpty(env[ENV.continueDir]) ?? join(home, ".continue")],
+      reason: "its dev_data token counts are estimated with its own tokenizer, not reported by the provider",
+      howTo: providerExport,
+    },
+    {
+      tool: "roo-code", name: "Roo Code", paths: ext("rooveterinaryinc.roo-cline"),
+      reason: "requests carry no model, and whether the input count includes the cache changed in October 2025",
+      howTo: providerExport,
+    },
+    {
+      tool: "cline-3", name: "Cline 3.x tasks", paths: ext("saoudrizwan.claude-dev"),
+      reason: "requests carry no model, and whether the input count includes the cache depends on the provider",
+      howTo: `Cline 4.x sessions (~/.cline/data/sessions) are read. For older tasks: ${providerExport}`,
+    },
+  ];
+}
+
+export function sourcePaths(env: Env, home: string, platform: string = process.platform): SourcePaths {
   const claude = nonEmpty(env[ENV.claudeConfigDir]);
   const claudeDirs = claude
     ? claude.split(",").map((s) => s.trim()).filter(Boolean)
@@ -98,7 +206,27 @@ export function sourcePaths(env: Env, home: string): SourcePaths {
     codexHome: nonEmpty(env[ENV.codexHome]) ?? join(home, ".codex"),
     // Gemini CLI keeps runtime files under ~/.cache/.gemini when it runs in the macOS sandbox.
     geminiTmpDirs: [join(geminiHome, ".gemini", "tmp"), join(geminiHome, ".cache", ".gemini", "tmp")],
+    opencodeDirs: [join(nonEmpty(env[ENV.xdgDataHome]) ?? join(home, ".local", "share"), "opencode")],
+    opencodeDb: nonEmpty(env[ENV.opencodeDb]),
+    gooseDataDirs: gooseDirs(env, home, platform),
+    clineSessionDirs: [clineSessions(env, home)],
+    noTokenTools: noTokenTools(env, home, platform),
   };
+}
+
+function gooseDirs(env: Env, home: string, platform: string): string[] {
+  const root = nonEmpty(env[ENV.goosePathRoot]);
+  if (root) return [join(root, "data")];
+  if (platform === "win32") return [join(appSupport(env, home, platform), "Block", "goose", "data")];
+  return [join(nonEmpty(env[ENV.xdgDataHome]) ?? join(home, ".local", "share"), "goose")];
+}
+
+function clineSessions(env: Env, home: string): string {
+  const explicit = nonEmpty(env[ENV.clineSessionDir]);
+  if (explicit) return explicit;
+  const data = nonEmpty(env[ENV.clineDataDir]);
+  if (data) return join(data, "sessions");
+  return join(nonEmpty(env[ENV.clineDir]) ?? join(home, ".cline"), "data", "sessions");
 }
 
 export function loadConfig(env: Env, home: string, flags: { api?: string; key?: string } = {}): CliConfig {

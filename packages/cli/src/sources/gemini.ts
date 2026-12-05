@@ -13,7 +13,7 @@
 import { relative, sep } from "node:path";
 
 import type { FileSystem, LogSource, ReadOptions, SourceResult, SourceStats, UsageEvent } from "../types.js";
-import { baseName, count, date, emptyStats, jsonLines, obj, str, type Json } from "./util.js";
+import { baseName, checkRoot, count, date, emptyStats, jsonLines, obj, str, type Json } from "./util.js";
 
 const LEGACY_HASH = /^[0-9a-f]{64}$/;
 
@@ -27,6 +27,7 @@ export class GeminiSource implements LogSource {
     const byKey = new Map<string, UsageEvent>();
     const sinceMs = options.since?.getTime() ?? -Infinity;
     for (const tmp of this.tmpDirs) {
+      if (!(await checkRoot(this.fs, stats, tmp))) continue;
       const files = await this.fs.listFiles(tmp, (n) => /\.jsonl?$/.test(n));
       for (const f of files) {
         const parts = relative(tmp, f.path).split(sep);

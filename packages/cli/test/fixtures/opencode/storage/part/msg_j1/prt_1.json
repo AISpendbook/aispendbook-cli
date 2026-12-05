@@ -1,0 +1,1 @@
+{"id":"prt_1","sessionID":"ses_j","messageID":"msg_j1","type":"step-finish","reason":"tool-calls","cost":0.02,"tokens":{"input":10,"output":20,"reasoning":0,"cache":{"read":400,"write":0}}}

@@ -138,8 +138,7 @@ export function formatTable(report: Report): string {
   if (report.totals.partialRequests) {
     out.push(`${n(report.totals.partialRequests)} request(s) used a mode or token type without its own list price; the standard rate was used or those tokens were left out.`);
   }
-  out.push(...report.notes);
-  return out.join("\n");
+  return out.join("\n"); // report.notes are printed with the coverage
 }
 
 export function totalsLine(report: Report): string {

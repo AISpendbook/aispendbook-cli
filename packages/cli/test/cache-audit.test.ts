@@ -75,7 +75,8 @@ describe("cache-audit", () => {
     const text = out.join("\n");
     expect(text).toMatch(/Measured: 7 of 9 requests repeated an earlier request's prompt; 16,450 repeated tokens, 39\.5% read from the cache\./);
     expect(text).toMatch(/Estimated saving \(estimate, not measured\): <\$0\.01 at list prices\./);
-    expect(text).toMatch(/Codex CLI and Gemini CLI are not audited/);
+    expect(text).toMatch(/Only Claude Code is audited/);
+    expect(text).toMatch(/Coverage:\n  Claude Code: found .*9 record\(s\) counted, 1 duplicate\(s\) removed/);
     expect(text).not.toMatch(/SECRET|—/);
   });
 

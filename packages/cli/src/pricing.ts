@@ -164,7 +164,11 @@ export class CatalogPriceBook implements PriceBook {
     let out = sheet.output_per_mtok;
     let cread = sheet.cache_read_per_mtok;
     const prompt = e.inputTokens + e.cacheReadTokens + e.cacheWriteTokens;
-    if (sheet.long_context_threshold_tokens && prompt > sheet.long_context_threshold_tokens) {
+    if (e.aggregated && sheet.long_context_threshold_tokens) {
+      // A summed export row: request sizes are unknown, so long-context rates cannot be applied.
+      partial = true;
+      notes.push("summed export row priced at the standard (not long-context) rate");
+    } else if (sheet.long_context_threshold_tokens && prompt > sheet.long_context_threshold_tokens) {
       inp = sheet.long_context_input_per_mtok ?? inp;
       out = sheet.long_context_output_per_mtok ?? out;
       cread = sheet.long_context_cache_read_per_mtok ?? cread;

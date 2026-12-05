@@ -1,7 +1,13 @@
 /** Shared types and the interfaces that every implementation in this package sits behind. */
 
-export const TOOLS = ["claude-code", "codex", "gemini"] as const;
+/** Tools whose local logs hold real, provider-reported token counts per request (docs/tool-coverage.md). */
+export const LOCAL_TOOLS = ["claude-code", "codex", "gemini", "opencode", "goose", "cline"] as const;
+/** Tools and providers whose numbers come from an official usage export, added with `aispendbook import`. */
+export const IMPORT_TOOLS = ["cursor", "github-copilot", "anthropic-api", "openai-api"] as const;
+export const TOOLS = [...LOCAL_TOOLS, ...IMPORT_TOOLS] as const;
 export type ToolId = (typeof TOOLS)[number];
+export type LocalToolId = (typeof LOCAL_TOOLS)[number];
+export type ImportToolId = (typeof IMPORT_TOOLS)[number];
 
 /**
  * One model request read from a local log. Only counts and identifiers: no prompt, code or message
@@ -23,6 +29,10 @@ export interface UsageEvent {
   cacheWrite1hTokens: number; // subset of cacheWriteTokens written with a 1-hour TTL
   /** Set when the log reports a tier or mode the price file has no separate price for. */
   standardRateNote?: string;
+  /** Set on records added with `aispendbook import`: the export format they came from. */
+  importedFrom?: string;
+  /** True when the record sums many requests (a daily or hourly export row), not one request. */
+  aggregated?: boolean;
 }
 
 export interface SourceStats {
@@ -30,6 +40,9 @@ export interface SourceStats {
   filesSkipped: number; // unreadable, or compressed without a decoder
   linesSkipped: number; // malformed or of an unknown shape
   duplicates: number; // repeated records of a request already counted
+  nonApiSkipped: number; // valid entries that are not billable model requests (synthetic, carried-forward totals, zero usage)
+  pathsChecked: string[];
+  pathsFound: string[];
 }
 
 export interface SourceResult {
@@ -65,6 +78,15 @@ export interface FileSystem {
   writeText(path: string, text: string): Promise<void>;
   /** Delete a directory and everything in it. */
   removeDir(path: string): Promise<void>;
+  /** Delete one file; a missing file is not an error. */
+  removeFile(path: string): Promise<void>;
+}
+
+/** Read-only SQLite access. `null` when this Node.js has no SQLite module (before 22.13). */
+export interface SqliteReader {
+  available(): Promise<boolean>;
+  /** Rows of a read-only query; throws when the file is not a readable database. */
+  query(path: string, sql: string, params?: (string | number)[]): Promise<Record<string, unknown>[]>;
 }
 
 export interface Clock {
@@ -84,7 +106,7 @@ export interface HttpResponse {
 /** The subset of fetch the uploader needs. */
 export type HttpClient = (
   url: string,
-  init: { method: string; headers: Record<string, string>; body: string },
+  init: { method: string; headers: Record<string, string>; body?: string },
 ) => Promise<HttpResponse>;
 
 export interface Output {

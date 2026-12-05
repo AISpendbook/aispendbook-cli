@@ -1,39 +1,35 @@
-/** Command-line entry: argument parsing and the report, sync and mcp commands. */
+/** Command-line entry: argument parsing and the commands. */
 import { readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 
 import { join } from "node:path";
 
+import { App, formatSentRows, UsageError, type AppDeps, type SyncOutcome } from "./app.js";
+import { AuthService, FileAuthStore } from "./auth.js";
 import { auditCaching, formatAudit } from "./cache-audit.js";
 import { compareUsage, formatComparison, toSavingsSummary, type ComparePeriods } from "./compare.js";
-import { DEFAULTS, ENV, loadConfig, type Env, type SourcePaths } from "./config.js";
+import { formatCoverage } from "./coverage.js";
+import { DEFAULTS, ENV, loadConfig } from "./config.js";
 import { McpServer, type UsageQuery, type UsageService } from "./mcp.js";
-import type { PriceBook } from "./pricing.js";
 import { localDay, parseDay, parseRange, type DateRange } from "./range.js";
-import { buildReport, collectUsage, filterTools, formatTable, GROUPINGS, PRICE_BASIS, type Grouping } from "./report.js";
+import { collectUsage, formatTable, GROUPINGS, PRICE_BASIS, type Grouping } from "./report.js";
 import { FileSavingsState, FileSkillInstaller } from "./savings.js";
-import { ClaudeCodeSource } from "./sources/claude-code.js";
 import { ClaudePromptChainSource } from "./sources/claude-prefix.js";
-import { CodexSource } from "./sources/codex.js";
-import { GeminiSource } from "./sources/gemini.js";
-import { SyncStateStore, toIngestEvent, type ComparisonPoster, type Uploader } from "./sync.js";
-import { TOOLS, type Clock, type FileSystem, type LogSource, type Output, type ToolId } from "./types.js";
+import type { ComparisonPoster } from "./sync.js";
+import { TOOLS, type Output, type ToolId } from "./types.js";
 
-export interface CliDeps {
-  env: Env;
-  home: string;
-  fs: FileSystem;
-  clock: Clock;
-  uploader: Uploader;
+export interface CliDeps extends AppDeps {
   poster: ComparisonPoster;
   /** The savings skill folder that `skill install` copies (holds SKILL.md). */
   skillSourceDir: string;
-  prices: PriceBook;
   output: Output;
   stdin: Readable;
   stdout: Writable;
-  version: string;
+  /** True when stdin and stdout are a terminal: running with no arguments opens the TUI. */
+  interactive: boolean;
+  /** The interactive TUI; absent in tests and non-terminal runs. */
+  tui?: (app: App) => Promise<number>;
 }
 
 export function packageVersion(): string {
@@ -44,52 +40,61 @@ export function packageVersion(): string {
   }
 }
 
-export function buildSources(fs: FileSystem, paths: SourcePaths): LogSource[] {
-  return [new ClaudeCodeSource(fs, paths.claudeDirs), new CodexSource(fs, paths.codexHome), new GeminiSource(fs, paths.geminiTmpDirs)];
-}
-
 export const HELP = `aispendbook: token usage and API-equivalent cost of your AI coding tools, from their local logs.
 
 Usage:
+  aispendbook                Interactive view (in a terminal): coverage, usage, sync and sign-in state
   aispendbook report [--since 7d|YYYY-MM-DD] [--until YYYY-MM-DD] [--by day|project|model|tool]
-                     [--source claude-code|codex|gemini] [--json]
-  aispendbook sync   [--key afk_...] [--api URL] [--since 30d|YYYY-MM-DD] [--source ...]
-                     [--project-names hashed|plain] [--dry-run]
+                     [--source TOOL[,TOOL]] [--json]
+  aispendbook doctor [--since ${DEFAULTS.doctorSince}] [--json]    Which tools were found and what was counted
+  aispendbook import FILE [--json]       Add an official usage export (format detected from the file)
+  aispendbook login [--api URL] | logout | whoami
+  aispendbook sync   [--since 30d|YYYY-MM-DD] [--source ...] [--project-names hashed|plain] [--dry-run]
+                     [--key afk_...] [--api URL]
   aispendbook report --compare [--split YYYY-MM-DD|ISO time | --marker NAME | --before A..B --after C..D]
                      [--window ${DEFAULTS.compareWindowDays}] [--min-sessions ${DEFAULTS.compareMinSessions}] [--source ...] [--json]
                      [--sync [--key afk_...] [--api URL] [--label TEXT]]
   aispendbook cache-audit [--since 30d|YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
   aispendbook skill install|uninstall|status [--dir PATH]
   aispendbook marker add NAME [--at YYYY-MM-DD|ISO time] | marker list | marker remove NAME
-  aispendbook mcp    Run a local MCP server on stdin/stdout (tool: my_local_ai_usage)
+  aispendbook mcp    Local MCP server on stdin/stdout (tools: my_local_ai_usage, sync_local_ai_usage)
   aispendbook --help | --version
 
-Sources: Claude Code (~/.claude/projects, or $${ENV.claudeConfigDir}), OpenAI Codex CLI
-(~/.codex/sessions, or $${ENV.codexHome}) and Gemini CLI (~/.gemini/tmp, or $${ENV.geminiHome}/.gemini/tmp).
+Local logs read (real token counts recorded by each tool): Claude Code (~/.claude/projects, or
+$${ENV.claudeConfigDir}), OpenAI Codex CLI and IDE extension (~/.codex, or $${ENV.codexHome}), Gemini CLI
+(~/.gemini/tmp, or $${ENV.geminiHome}/.gemini/tmp), opencode (~/.local/share/opencode, or $${ENV.xdgDataHome}),
+goose (~/.local/share/goose/sessions, or $${ENV.goosePathRoot}) and Cline 4.x (~/.cline/data/sessions).
+--source takes those ids and the import ids (${TOOLS.join(", ")}).
+Tools that keep no token counts locally (Cursor, GitHub Copilot, Windsurf, Kiro, Antigravity, Zed,
+Continue, Roo Code) are listed under every report with how to get their numbers.
 
-report  Reads local logs only and never uploads. --since defaults to ${DEFAULTS.reportSince} (today and the
-        6 days before). --until names the last day included. --source may repeat or take a comma list.
-sync    Uploads counts only (no prompts, code or messages) to {api}/api/v1/ingest/batch.
-        --key defaults to $${ENV.ingestionKey}; --api defaults to $${ENV.apiBase} or ${DEFAULTS.apiBase}.
-        Project names are hashed unless --project-names plain. --dry-run shows what would be sent.
-        Without --since it starts ${DEFAULTS.syncOverlapDays} day before the last sync (state in $${ENV.home},
-        default ~/${DEFAULTS.stateDirName}), or ${DEFAULTS.firstSyncSince} back on the first run. Re-sent events are deduplicated.
+report  Reads local logs and imports only and never uploads. --since defaults to ${DEFAULTS.reportSince} (today and
+        the 6 days before). --until names the last day included. A coverage summary follows the table.
+import  Cursor usage CSV, GitHub AI usage report CSV, Anthropic usage report JSON (Admin API) and OpenAI
+        completions usage JSON. Records are labelled with their source and kept in the state directory;
+        importing the same export again adds nothing.
+login   Signs in through your browser (OAuth with PKCE, redirect to 127.0.0.1) and keeps the token in
+        auth.json in $${ENV.home} (default ~/${DEFAULTS.stateDirName}), readable by you only. logout revokes and removes it.
+sync    Sends counts only (no prompts, code or messages) to the signed-in workspace ({api}${DEFAULTS.ingestPath}),
+        one record per request with a stable id, so running it again never counts twice. Prints what was sent
+        per day, tool and model. Values are estimates from local logs at list prices, not billed amounts.
+        --key (or $${ENV.ingestionKey}) uses an ingestion key instead of the sign-in. Project names are
+        hashed unless --project-names plain. Without --since it starts ${DEFAULTS.syncOverlapDays} day before the last sync,
+        or ${DEFAULTS.firstSyncSince} back on the first run. --dry-run shows what would be sent.
 --compare  Splits sessions at the savings skill install (default), a marker, or --split, using
-        --window days on each side; or compares --before and --after date ranges. Shows each side's
-        sessions, requests, tokens, cost, and cost per session, request and output token with the
-        median and 25th to 75th percentiles. Below --min-sessions on either side it says "not enough
-        data". Differences are observations, not savings: the work differs. --sync sends the summary
-        (numbers only) to your workspace.
+        --window days on each side; or compares --before and --after date ranges. Below --min-sessions on
+        either side it says "not enough data". Differences are observations, not savings: the work differs.
 cache-audit  Claude Code only. Hashes message chains in memory to find prompts repeated from an earlier
         request, and counts repeated tokens read from cache, billed at full price or written again,
         with an estimated saving at dated list prices. Nothing is uploaded or printed but totals.
+mcp     For Claude Code, Codex, Cursor and other local MCP clients. Remote connectors in Claude.ai or
+        ChatGPT run in the cloud and cannot read this computer's logs.
 skill   Copies the savings skill to ~/${DEFAULTS.skillsDir}/${DEFAULTS.skillName} (or --dir) and records the time
         in ${DEFAULTS.savingsFileName} in the state directory, for --compare.
 
 ${PRICE_BASIS}
 `;
 
-class UsageError extends Error {}
 
 function tools(values: string[] | undefined): ToolId[] | null {
   if (!values?.length) return null;
@@ -105,11 +110,11 @@ function grouping(v: string | undefined): Grouping {
 }
 
 function makeService(deps: CliDeps): UsageService {
-  const sources = buildSources(deps.fs, loadConfig(deps.env, deps.home).sources);
   return {
-    async report(q: UsageQuery) {
-      const range = parseRange(q.since, q.until, deps.clock.now());
-      return buildReport(await collectUsage(filterTools(sources, q.source), range), deps.prices, q.by, range);
+    report: (q: UsageQuery) => new App(deps).report(q),
+    sync: async (q) => {
+      const o = await new App(deps).sync({ since: q.since, source: q.source, plainProjectNames: false, dryRun: q.dryRun });
+      return { text: formatSync(o), outcome: o };
     },
   };
 }
@@ -185,16 +190,17 @@ async function comparePeriods(values: Record<string, string | boolean | string[]
 async function compare(values: Record<string, string | boolean | string[] | undefined>, deps: CliDeps): Promise<number> {
   const periods = await comparePeriods(values, deps);
   const minSessions = positiveInt(values["min-sessions"] as string | undefined, DEFAULTS.compareMinSessions, "--min-sessions");
-  const cfg = loadConfig(deps.env, deps.home, { api: values.api as string | undefined, key: values.key as string | undefined });
-  if (values.sync && !cfg.ingestionKey) throw new UsageError(`--sync needs an ingestion key: pass --key afk_... or set ${ENV.ingestionKey}.`);
-  const sources = filterTools(buildSources(deps.fs, cfg.sources), tools(values.source as string[] | undefined));
-  const usage = await collectUsage(sources, { since: periods.before.since, until: periods.after.until });
+  const app = new App(deps, { api: values.api as string | undefined, key: values.key as string | undefined });
+  const cfg = app.config;
+  const cred = values.sync ? await app.credential() : null;
+  if (values.sync && !cred) throw new UsageError(`--sync needs a sign-in (aispendbook login) or an ingestion key (--key afk_... or ${ENV.ingestionKey}).`);
+  const usage = await collectUsage(app.sources(tools(values.source as string[] | undefined)), { since: periods.before.since, until: periods.after.until });
   const c = compareUsage(usage.events, deps.prices, periods, { minSessions, workShift: DEFAULTS.compareWorkShift });
   deps.output.out(values.json ? JSON.stringify({ ...c, cost_unit: "USD micros" }, null, 2) : formatComparison(c));
   if (!values.sync) return 0;
   const label = (values.label as string | undefined) ?? `${periods.splitSource} ${localDay(periods.after.since)}`;
   const r = await deps.poster.post(toSavingsSummary(c, label.slice(0, 200), { name: DEFAULTS.sdkName, version: deps.version }), {
-    apiBase: cfg.apiBase, path: DEFAULTS.savingsPath, key: cfg.ingestionKey as string,
+    apiBase: cfg.apiBase, path: DEFAULTS.savingsPath, key: cred!.token,
   });
   if (r.error) {
     deps.output.err(`Comparison not sent: ${r.error}`);
@@ -215,8 +221,11 @@ async function cacheAudit(args: string[], deps: CliDeps): Promise<number> {
   const inRange = links.filter((l) => l.at >= range.since && (range.until === null || l.at < range.until));
   const lastDay = range.until ? localDay(new Date(range.until.getTime() - 1)) : null;
   const a = auditCaching(inRange, deps.prices, { since: localDay(range.since), until: lastDay });
-  a.notes.push("Codex CLI and Gemini CLI are not audited: their providers cache automatically and the logs carry no message chain to hash.");
-  deps.output.out(values.json ? JSON.stringify({ ...a, cost_unit: "USD micros" }, null, 2) : formatAudit(a));
+  a.notes.push("Only Claude Code is audited: the other tools' logs carry no message chain to hash, and OpenAI and Google cache automatically.");
+  const { coverage } = await new App(deps).collect(range, null);
+  deps.output.out(values.json ? JSON.stringify({ ...a, coverage, cost_unit: "USD micros" }, null, 2) : `${formatAudit(a)}
+
+${formatCoverage(coverage)}`);
   return 0;
 }
 
@@ -299,11 +308,90 @@ async function report(args: string[], deps: CliDeps): Promise<number> {
   for (const k of ["split", "marker", "before", "after", "window", "min-sessions", "sync", "key", "api", "label"] as const) {
     if (values[k] !== undefined) throw new UsageError(`--${k} works with --compare only`);
   }
-  const r = await makeService(deps).report({
+  const r = await new App(deps).report({
     since: values.since ?? DEFAULTS.reportSince, until: values.until, by: grouping(values.by), source: tools(values.source),
   });
-  deps.output.out(values.json ? JSON.stringify({ ...r, cost_unit: "USD micros" }, null, 2) : formatTable(r));
+  deps.output.out(values.json ? JSON.stringify({ ...r, cost_unit: "USD micros" }, null, 2) : `${formatTable(r)}\n\n${formatCoverage(r.coverage)}`);
   return 0;
+}
+
+async function doctor(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { since: { type: "string" }, json: { type: "boolean" } } });
+  const c = await new App(deps).coverage(values.since ?? DEFAULTS.doctorSince);
+  deps.output.out(values.json ? JSON.stringify(c, null, 2) : formatCoverage(c));
+  return 0;
+}
+
+async function importCmd(args: string[], deps: CliDeps): Promise<number> {
+  const { values, positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: { json: { type: "boolean" } } });
+  if (positionals.length !== 1) throw new UsageError("Use: aispendbook import FILE");
+  const r = await new App(deps).importFile(positionals[0]!);
+  if (values.json) {
+    deps.output.out(JSON.stringify(r, null, 2));
+    return 0;
+  }
+  deps.output.out(
+    `${r.label}: ${r.parsed} record(s) read, ${r.added} added, ${r.duplicates} already imported, ${r.rowsSkipped} row(s) skipped (no date, model or token counts). ` +
+      `They are labelled "${r.tool}" in reports.`,
+  );
+  for (const note of r.notes) deps.output.out(note);
+  return 0;
+}
+
+async function login(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { api: { type: "string" } } });
+  const app = new App(deps, { api: values.api });
+  const auth = new AuthService({
+    server: deps.authServer, receiver: deps.receiver, opener: deps.opener,
+    store: new FileAuthStore(deps.fs, app.config.stateDir), clock: deps.clock, say: (t) => deps.output.err(t),
+  });
+  const a = await auth.login(app.config.apiBase, DEFAULTS.loginTimeoutMs);
+  let who = "";
+  try {
+    const id = await deps.workspace.whoami(app.config.apiBase, a.accessToken);
+    who = ` to ${id.orgName ?? id.orgId}${id.email ? ` as ${id.email}` : ""}`;
+  } catch {
+    who = "";
+  }
+  deps.output.out(`Signed in${who} (${a.scope}). The token is saved in ${new FileAuthStore(deps.fs, app.config.stateDir).path}, readable by you only. Send usage with: aispendbook sync`);
+  return 0;
+}
+
+async function logout(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { api: { type: "string" } } });
+  const r = await new App(deps, { api: values.api }).auth.logout();
+  deps.output.out(r.removed ? `Signed out${r.revoked ? " and revoked the token" : " (the server could not be reached to revoke it; remove it in Settings, Connected apps)"}.` : "Not signed in.");
+  return 0;
+}
+
+async function whoami(args: string[], deps: CliDeps): Promise<number> {
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { json: { type: "boolean" }, api: { type: "string" } } });
+  const app = new App(deps, { api: values.api });
+  const id = await app.whoami();
+  if (!id) {
+    deps.output.out(values.json ? JSON.stringify({ signed_in: false }) : "Not signed in. Run: aispendbook login");
+    return 1;
+  }
+  deps.output.out(values.json ? JSON.stringify({ signed_in: true, api: app.config.apiBase, ...id }, null, 2)
+    : `${id.orgName ?? id.orgId}${id.email ? `, ${id.email}` : ""}${id.role ? ` (${id.role})` : ""} at ${app.config.apiBase}, using ${id.credential === "oauth" ? "the browser sign-in" : "an ingestion key"}. Scopes: ${id.scopes.join(" ") || "none"}.`);
+  return 0;
+}
+
+export function formatSync(o: SyncOutcome): string {
+  const out = [
+    `${o.dryRun ? "Would send" : "Sending"} ${o.events} record(s) since ${o.since} to ${o.endpoint} in ${o.batches} batch(es).`,
+  ];
+  if (o.rows.length) out.push("", formatSentRows(o.rows), "");
+  out.push(o.basis);
+  if (o.result) {
+    const r = o.result;
+    out.push(`Written: ${r.accepted}. Already in the workspace (duplicates): ${r.duplicates + r.crossSourceDuplicates}. Rejected: ${r.rejected}. Batches sent: ${r.batchesSent} of ${o.batches}.`);
+    for (const reason of r.rejectedReasons) out.push(`Rejected: ${reason}`);
+    if (r.error) out.push(`Upload stopped: ${r.error}`);
+  } else if (!o.dryRun && !o.events) out.push("Nothing to upload.");
+  if (!o.dryRun && o.coverageError) out.push(`The coverage list was not sent: ${o.coverageError}`);
+  out.push(...o.notes);
+  return out.join("\n");
 }
 
 async function sync(args: string[], deps: CliDeps): Promise<number> {
@@ -311,61 +399,16 @@ async function sync(args: string[], deps: CliDeps): Promise<number> {
     args, strict: true, allowPositionals: false,
     options: {
       key: { type: "string" }, api: { type: "string" }, since: { type: "string" }, source: { type: "string", multiple: true },
-      "project-names": { type: "string" }, "dry-run": { type: "boolean" },
+      "project-names": { type: "string" }, "dry-run": { type: "boolean" }, json: { type: "boolean" },
     },
   });
   const names = values["project-names"] ?? "hashed";
   if (names !== "hashed" && names !== "plain") throw new UsageError("--project-names must be hashed or plain");
-  const cfg = loadConfig(deps.env, deps.home, { api: values.api, key: values.key });
-  const dryRun = values["dry-run"] === true;
-  if (!dryRun && !cfg.ingestionKey) {
-    throw new UsageError(`An ingestion key is needed: pass --key afk_... or set ${ENV.ingestionKey}. Create one in AI Spendbook under Settings, Ingestion keys.`);
-  }
-  if (!/^https?:\/\//.test(cfg.apiBase)) throw new UsageError("--api must start with https:// or http://");
-
-  const now = deps.clock.now();
-  const state = new SyncStateStore(deps.fs, cfg.stateDir);
-  const saved = await state.load();
-  let range: DateRange;
-  const last = saved.lastSyncAt[cfg.apiBase];
-  if (values.since) range = parseRange(values.since, undefined, now);
-  else if (last && !Number.isNaN(Date.parse(last))) {
-    range = { since: new Date(Date.parse(last) - DEFAULTS.syncOverlapDays * 86_400_000), until: null };
-  } else range = parseRange(DEFAULTS.firstSyncSince, undefined, now);
-  const oldest = new Date(now.getTime() - DEFAULTS.maxEventAgeDays * 86_400_000);
-  if (range.since < oldest) range = { ...range, since: oldest };
-
-  const sources = filterTools(buildSources(deps.fs, cfg.sources), tools(values.source));
-  const usage = await collectUsage(sources, range);
-  const events = usage.events
-    .filter((e) => e.occurredAt <= now)
-    .map((e) => toIngestEvent(e, { plainProjectNames: names === "plain", version: deps.version }));
-  const batches = Math.ceil(events.length / DEFAULTS.batchSize);
-  deps.output.err(`Found ${events.length} request(s) since ${range.since.toISOString()} in ${batches} batch(es) of up to ${DEFAULTS.batchSize}.`);
-  for (const n of usage.notes) deps.output.err(n);
-  if (dryRun) {
-    deps.output.out(JSON.stringify({ dry_run: true, endpoint: `${cfg.apiBase}${DEFAULTS.ingestPath}`, events: events.length, batches, sample: events.slice(0, 3) }, null, 2));
-    return 0;
-  }
-  if (!events.length) {
-    deps.output.out("Nothing to upload.");
-    return 0;
-  }
-  const r = await deps.uploader.upload(events, {
-    apiBase: cfg.apiBase, ingestPath: DEFAULTS.ingestPath, key: cfg.ingestionKey as string, batchSize: DEFAULTS.batchSize,
-    maxRetries: DEFAULTS.maxRetries, maxRetryWaitMs: DEFAULTS.maxRetryWaitMs,
+  const o = await new App(deps, { api: values.api, key: values.key }).sync({
+    since: values.since, source: tools(values.source), plainProjectNames: names === "plain", dryRun: values["dry-run"] === true,
   });
-  deps.output.out(
-    `Written: ${r.accepted}. Already uploaded (duplicates): ${r.duplicates + r.crossSourceDuplicates}. Rejected: ${r.rejected}. Batches sent: ${r.batchesSent} of ${batches}.`,
-  );
-  for (const reason of r.rejectedReasons) deps.output.err(`Rejected: ${reason}`);
-  if (r.error) {
-    deps.output.err(`Upload stopped: ${r.error}`);
-    return 1;
-  }
-  saved.lastSyncAt[cfg.apiBase] = now.toISOString();
-  await state.save(saved);
-  return 0;
+  deps.output.out(values.json ? JSON.stringify(o, null, 2) : formatSync(o));
+  return o.result?.error ? 1 : 0;
 }
 
 async function mcp(deps: CliDeps): Promise<number> {
@@ -377,8 +420,15 @@ async function mcp(deps: CliDeps): Promise<number> {
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const [command, ...rest] = argv;
   try {
+    if (rest.includes("--help") && command !== undefined && !["skill", "marker"].includes(command)) {
+      deps.output.out(HELP);
+      return 0;
+    }
     switch (command) {
       case undefined:
+        if (deps.interactive && deps.tui) return await deps.tui(new App(deps));
+        deps.output.out(HELP);
+        return 0;
       case "help":
       case "--help":
       case "-h":
@@ -389,13 +439,20 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         deps.output.out(deps.version);
         return 0;
       case "report":
-        if (rest.includes("--help")) return deps.output.out(HELP), 0;
         return await report(rest, deps);
+      case "doctor":
+        return await doctor(rest, deps);
+      case "import":
+        return await importCmd(rest, deps);
+      case "login":
+        return await login(rest, deps);
+      case "logout":
+        return await logout(rest, deps);
+      case "whoami":
+        return await whoami(rest, deps);
       case "sync":
-        if (rest.includes("--help")) return deps.output.out(HELP), 0;
         return await sync(rest, deps);
       case "cache-audit":
-        if (rest.includes("--help")) return deps.output.out(HELP), 0;
         return await cacheAudit(rest, deps);
       case "skill":
         return await skill(rest, deps);

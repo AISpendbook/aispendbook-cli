@@ -1,0 +1,4 @@
+date,model,username,user_id,product,sku,quantity,unit_type,applied_cost_per_quantity,gross_amount,discount_amount,net_amount,organization,cost_center_name,input,output,cache_read,cache_write,app_client_id
+2026-11-20,claude-sonnet-4.5,octo,101,copilot,copilot_premium_request,3,requests,0.04,0.12,0.12,0,acme,,12000,800,40000,0,
+2026-11-20,gpt-5,octo,101,copilot,copilot_premium_request,1,requests,0.04,0.04,0.04,0,acme,,3000,200,0,0,
+2026-11-21,gpt-5,octo,101,copilot,copilot_premium_request,0,requests,0.04,0,0,0,acme,,0,0,0,0,

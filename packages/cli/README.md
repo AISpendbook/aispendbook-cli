@@ -1,14 +1,18 @@
 # @aispendbook/cli
 
 `aispendbook` reads the local logs of your AI coding tools and reports token usage and its
-API-equivalent cost. It compares your sessions before and after a change (such as installing the
-AI Spendbook savings skill), audits prompt caching, can upload the counts to AI Spendbook, and can
-run as a local MCP server so Claude Code can answer "what did my Claude Code usage cost this week?".
+API-equivalent cost. It imports official usage exports for tools that keep no counts locally, says
+under every report which tools it found and what it counted, compares your sessions before and after
+a change (such as installing the AI Spendbook savings skill), audits prompt caching, syncs the counts
+to your AI Spendbook workspace after you sign in, and runs as a local MCP server.
 
-Node.js 18.3 or later. No runtime dependencies.
+Node.js 18.3 or later. No runtime dependencies. opencode and goose databases need Node.js 22.13 or
+later (`node:sqlite`); compressed Codex sessions need 22.15 or later.
 
 ```sh
-npx -y @aispendbook/cli report
+npx -y @aispendbook/cli            # interactive view in a terminal
+npx -y @aispendbook/cli report     # the plain table
+npx -y @aispendbook/cli doctor     # only the coverage: which tools were found and what was counted
 ```
 
 ## What it reads
@@ -18,6 +22,14 @@ npx -y @aispendbook/cli report
 | Claude Code | `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects` (or each directory in `CLAUDE_CONFIG_DIR`, comma-separated) | Claude Code writes a response once per content block and copies messages into subagent and resumed transcripts. Records are counted once per message id and request id. `<synthetic>` messages are skipped. |
 | OpenAI Codex CLI | `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions` (or `CODEX_HOME`) | Uses per-response `token_usage_record` lines when a file has them, otherwise `token_count` events, skipping a repeated cumulative total. Compressed `.jsonl.zst` archives need Node.js 22.15 or later; on older versions they are skipped and the report says how many. |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/` (or `GEMINI_CLI_HOME/.gemini/tmp`) | Reads the JSON Lines chat files and the older single-JSON chat files. `tokens.input` includes cached tokens; tool-use prompt tokens are added to input and thinking tokens to output. |
+| opencode | `~/.local/share/opencode` (or `XDG_DATA_HOME/opencode`, `OPENCODE_DB`) on every OS | Per-step counts from `step-finish` parts (v1 database) or `session_message` rows (v2), and the older JSON storage, once per part or message id. |
+| goose | `~/.local/share/goose/sessions/sessions.db`, Windows `%APPDATA%\Block\goose\data\sessions` (or `GOOSE_PATH_ROOT`) | One `usage_ledger` row per provider call. Pre-ledger session totals without a model are skipped. |
+| Cline 4.x | `~/.cline/data/sessions/<id>/<id>.messages.json` (or `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR`) | Per-call `metrics` on assistant messages, with the model. |
+
+Cursor, GitHub Copilot, Windsurf, Kiro, Antigravity, Zed, Continue, Roo Code and Cline 3.x keep no
+reliable per-request token counts locally, so they are not read; tokens are never estimated. When
+one is installed, the coverage summary lists it with how to get its numbers. The research, paths per
+OS and sources are in [docs/tool-coverage.md](docs/tool-coverage.md).
 
 Bad lines and unknown shapes are skipped and counted, never fatal. Log files are opened read-only and
 only these fields are extracted: model, timestamps, token counts, session, message and response ids,
@@ -31,27 +43,73 @@ project (`<project>/.claude/worktrees/<name>`) counts as that project.
 
 ```sh
 aispendbook report [--since 7d|YYYY-MM-DD] [--until YYYY-MM-DD] [--by day|project|model|tool]
-                   [--source claude-code|codex|gemini] [--json]
+                   [--source TOOL[,TOOL]] [--json]
 ```
 
 Local only: `report` makes no network calls. `--since 7d` (the default) means today and the 6 days
 before, in local time. `--until` names the last day included. `--source` may repeat or take a comma
-list. Columns: requests, uncached input, cache write, cache read, output and total tokens, and cost.
-`--json` prints the same data with cost in integer USD micros.
+list of `claude-code`, `codex`, `gemini`, `opencode`, `goose`, `cline`, `cursor`, `github-copilot`,
+`anthropic-api` and `openai-api`. Columns: requests, uncached input, cache write, cache read, output
+and total tokens, and cost. `--json` prints the same data with cost in integer USD micros, and a
+`coverage` object.
+
+## Coverage summary and doctor
+
+```sh
+aispendbook doctor [--since 30d] [--json]
+```
+
+Every `report` and `cache-audit` ends with a coverage summary, and `doctor` prints only that. Per
+tool: found or not found, with the paths checked; files read, records counted, duplicates removed,
+and synthetic or non-API entries skipped; models without a list price. Then the tools that are
+installed but keep no token counts, each with how to get its numbers, and warnings when two sources
+count the same usage (an Anthropic usage report next to Claude Code logs, or an OpenAI one next to
+Codex).
+
+## import
+
+```sh
+aispendbook import FILE [--json]
+```
+
+Adds an official usage export. The format is detected from the file: Cursor usage CSV, GitHub AI
+usage report CSV, Anthropic Admin API usage report JSON, OpenAI organization completions usage JSON.
+Records are labelled with the export they came from and stored in `imports/<tool>.json` in the state
+directory; importing the same file again adds nothing. GitHub rows are daily sums and are priced
+without the long-context tier, which the report notes.
+
+## login, logout and whoami
+
+```sh
+aispendbook login [--api https://www.aispendbook.com]
+aispendbook whoami [--json]
+aispendbook logout
+```
+
+`login` opens your browser to sign in to AI Spendbook (OAuth 2.1 with PKCE; the authorization server
+and resource come from the API's `/.well-known` metadata; the CLI registers itself as a client and
+receives the code on `http://127.0.0.1:<random port>/callback`, as RFC 8252 describes). It asks for
+`workspace.read` and `spend.write`. The tokens are kept in `auth.json` in the state directory with
+file mode 0600 and refreshed when they expire. `whoami` shows the workspace, account and role.
+`logout` revokes the sign-in and deletes the file. Adding usage needs the admin or owner role.
 
 ## sync
 
 ```sh
-export AISPENDBOOK_INGESTION_KEY=afk_...
-aispendbook sync [--api https://www.aispendbook.com] [--since 30d|YYYY-MM-DD]
-                 [--source ...] [--project-names hashed|plain] [--dry-run]
+aispendbook login
+aispendbook sync [--since 30d|YYYY-MM-DD] [--source ...] [--project-names hashed|plain] [--dry-run] [--json]
+                 [--key afk_...] [--api URL]
 ```
 
-Uploads to `POST {api}/api/v1/ingest/batch` with `Authorization: Bearer <ingestion key>`, in batches
-of up to 500 events. A 429 response is retried after its `Retry-After`; server errors are retried with
+Never anonymous: without a sign-in (or an ingestion key in `--key` or
+`AISPENDBOOK_INGESTION_KEY`) nothing is sent. Uploads to `POST {api}/api/v1/ingest/batch` in batches
+of up to 500 events, then sends the coverage list (tool, status, record count and last record time per
+tool) to `POST {api}/api/v1/cli/coverage`, which the Usage page shows as which tools report and when
+they last synced. The command prints exactly what was sent, per day, tool and model: requests, tokens
+and the API-equivalent cost. These are estimates from local logs at list prices, not billed amounts. A 429 response is retried after its `Retry-After`; server errors are retried with
 backoff, up to 5 times. The command prints how many events were written, how many were already there
-and how many were rejected. `--dry-run` prints the event count and a sample of what would be sent,
-and needs no key.
+and how many were rejected. `--dry-run` prints the same table and a sample of the events without
+sending, and needs no sign-in.
 
 Without `--since`, a sync starts one day before the last successful one (kept in
 `~/.aispendbook/sync-state.json`, or `AISPENDBOOK_HOME`), and the first sync looks back 30 days.
@@ -76,13 +134,16 @@ One event per model request, and nothing else:
   "feature": "claude-code",
   "project_id": "p_<24 hex: sha256 of the project name>",
   "session_id": "s_<24 hex: sha256 of the session id>",
-  "sdk": { "name": "aispendbook-cli", "version": "0.1.0" }
+  "sdk": { "name": "aispendbook-cli", "version": "0.2.0" },
+  "metadata": { "source": "aispendbook-cli", "basis": "local-log", "tool": "claude-code" }
 }
 ```
 
 `input_tokens` is uncached input. `cache_write_1h_tokens` is the part of `cache_write_tokens` written
-with a 1-hour lifetime. `feature` is `claude-code`, `codex` or `gemini`, and event ids start with
-`cc_`, `cx_` or `gm_`.
+with a 1-hour lifetime. `feature` and `metadata.tool` name the tool. `metadata.basis` is `local-log`,
+or `import:<format>` for imported exports (`import:<format>:summed` for daily sums). Event ids start
+with `cc_`, `cx_`, `gm_`, `oc_`, `gs_`, `cl_`, `cu_`, `gh_`, `an_` or `oa_`. Records are sent one per
+request, not as daily totals, so a later sync of the same day adds only the new requests.
 
 Not uploaded: prompts, responses, code, file paths, tool calls, the working directory, request ids
 and readable message or session ids. Project names are hashed unless you pass
@@ -121,7 +182,8 @@ How it is measured:
   lies inside the before period's 25th to 75th percentiles, and when list prices changed.
 
 `--sync` sends the summary, numbers only (no projects, models, prompts or ids), to
-`POST {api}/api/v1/savings-comparisons/ingest` with an ingestion key. It shows on the Usage page.
+`POST {api}/api/v1/savings-comparisons/ingest` with your sign-in or an ingestion key. It shows on the
+Usage page.
 
 ## cache-audit
 
@@ -164,9 +226,23 @@ claude mcp add aispendbook -- npx -y @aispendbook/cli mcp
 ```
 
 Runs a local MCP server over stdio (newline-delimited JSON-RPC 2.0, protocol version 2025-11-25)
-with one read-only tool, `my_local_ai_usage`. Arguments: `since`, `until`, `by` and `source`, as for
-`report`. It returns a text summary and the table as `structuredContent`. Nothing is uploaded, and
-nothing but protocol messages is written to stdout.
+for Claude Code, Codex, Cursor and other MCP clients on this computer. Tools:
+
+- `my_local_ai_usage` (read-only): arguments `since`, `until`, `by` and `source`, as for `report`.
+  Returns a text summary with the coverage and the table as `structuredContent`.
+- `sync_local_ai_usage`: arguments `since`, `source` and `dry_run`. Sends the counts to the signed-in
+  workspace, as `sync` does, and returns what was sent. Needs `aispendbook login` first.
+
+Nothing but protocol messages is written to stdout. Remote MCP connectors in Claude.ai or ChatGPT run
+in the cloud and cannot read the logs on your computer; for those, run `aispendbook sync` and use the
+AI Spendbook workspace connector, which reads what was synced.
+
+## Interactive view
+
+Run `aispendbook` with no arguments in a terminal for a full-screen view of the coverage, usage by
+tool, model or day (keys `t`, `m`, `d`), sync status and sign-in state. `r` reloads, `s` shows what a
+sync would send and asks before sending, `q` quits. Plain ANSI, no dependencies. When the output is
+not a terminal, or with `--help`, it prints the help text as before.
 
 ## Price basis
 
@@ -185,15 +261,18 @@ example a fast mode) are priced at the standard rate and counted in the report's
 
 | Setting | Flag | Environment | Default |
 | --- | --- | --- | --- |
-| Ingestion key | `--key` | `AISPENDBOOK_INGESTION_KEY` | none |
+| Ingestion key (instead of `login`) | `--key` | `AISPENDBOOK_INGESTION_KEY` | none |
 | API base URL | `--api` | `AISPENDBOOK_API` | `https://www.aispendbook.com` |
-| State directory (sync state, skill install time, markers) | | `AISPENDBOOK_HOME` | `~/.aispendbook` |
+| State directory (sign-in, sync state, imports, skill install time, markers) | | `AISPENDBOOK_HOME` | `~/.aispendbook` |
 | Skills directory | `--dir` | | `~/.claude/skills` |
 | Sessions per side for a comparison | `--min-sessions` | | 20 |
 | Days on each side of a split | `--window` | | 30 |
 | Claude Code config directories | | `CLAUDE_CONFIG_DIR` | `~/.claude`, `~/.config/claude` |
 | Codex home | | `CODEX_HOME` | `~/.codex` |
 | Gemini CLI home | | `GEMINI_CLI_HOME` | your home directory |
+| opencode data | | `XDG_DATA_HOME`, `OPENCODE_DB` | `~/.local/share/opencode` |
+| goose data | | `GOOSE_PATH_ROOT` | `~/.local/share/goose` (Windows `%APPDATA%\Block\goose\data`) |
+| Cline sessions | | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` | `~/.cline/data/sessions` |
 
 All defaults live in `src/config.ts`.
 
@@ -203,6 +282,9 @@ All defaults live in `src/config.ts`.
 npm run build      # tsc to dist/, copies prices.json and ../savings-skill/skill
 npm run typecheck
 npm test           # vitest, against synthetic logs in test/fixtures
+AISPENDBOOK_REAL_RECOUNT=1 npx vitest run test/recount.test.ts --disableConsoleIntercept
+                   # read-only recount of this machine's Claude Code and Codex logs by a second,
+                   # independent parser (test/recount.ts); prints totals only
 # refresh prices (from services/api):
 uv run python ../../scripts/export_cli_prices.py
 ```

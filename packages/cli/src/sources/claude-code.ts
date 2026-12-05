@@ -10,7 +10,7 @@
 import { join, relative, sep } from "node:path";
 
 import type { FileSystem, LogSource, ReadOptions, SourceResult, UsageEvent } from "../types.js";
-import { count, date, emptyStats, jsonLines, obj, projectFromCwd, str } from "./util.js";
+import { checkRoot, count, date, emptyStats, jsonLines, obj, projectFromCwd, str } from "./util.js";
 
 const SYNTHETIC_MODEL = /^<.*>$/; // "<synthetic>": local messages that never reached a model
 const STANDARD = new Set(["standard", "default"]);
@@ -24,8 +24,10 @@ export class ClaudeCodeSource implements LogSource {
     const stats = emptyStats();
     const byKey = new Map<string, UsageEvent>();
     const sinceMs = options.since?.getTime() ?? -Infinity;
+    const synthetic = new Set<string>();
     for (const dir of this.configDirs) {
       const root = join(dir, "projects");
+      if (!(await checkRoot(this.fs, stats, root))) continue;
       const files = await this.fs.listFiles(root, (n) => n.endsWith(".jsonl"));
       for (const f of files) {
         if (f.mtimeMs < sinceMs) continue;
@@ -45,7 +47,10 @@ export class ClaudeCodeSource implements LogSource {
             stats.linesSkipped++;
             continue;
           }
-          if (ev === "skip") continue;
+          if (ev === "skip") {
+            synthetic.add(`${str(obj(line.message)?.id)}:${str(line.requestId) ?? ""}`);
+            continue;
+          }
           const prev = byKey.get(ev.dedupeKey);
           if (prev) {
             stats.duplicates++;
@@ -56,6 +61,7 @@ export class ClaudeCodeSource implements LogSource {
         }
       }
     }
+    stats.nonApiSkipped = synthetic.size;
     return { events: [...byKey.values()], stats, notes: [] };
   }
 }

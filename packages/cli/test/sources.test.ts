@@ -79,6 +79,7 @@ describe("Codex", () => {
       isDirectory: async () => true,
       writeText: async () => undefined,
       removeDir: async () => undefined,
+      removeFile: async () => undefined,
     };
     const r = await new CodexSource(fake, "/codex").read({});
     expect(r.stats.filesSkipped).toBe(1);

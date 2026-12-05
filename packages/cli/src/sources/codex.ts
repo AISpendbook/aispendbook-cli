@@ -14,7 +14,7 @@
 import { join } from "node:path";
 
 import type { FileSystem, LogSource, ReadOptions, SourceResult, SourceStats, UsageEvent } from "../types.js";
-import { count, date, emptyStats, jsonLines, obj, projectFromCwd, str, type Json } from "./util.js";
+import { checkRoot, count, date, emptyStats, jsonLines, obj, projectFromCwd, str, type Json } from "./util.js";
 
 const ROLLOUT = /^rollout-.*\.jsonl(\.zst)?$/;
 
@@ -30,6 +30,7 @@ export class CodexSource implements LogSource {
     const sinceMs = options.since?.getTime() ?? -Infinity;
     let noDecoder = 0;
     for (const sub of ["sessions", "archived_sessions"]) {
+      if (!(await checkRoot(this.fs, stats, join(this.codexHome, sub)))) continue;
       const files = await this.fs.listFiles(join(this.codexHome, sub), (n) => ROLLOUT.test(n));
       for (const f of files) {
         if (f.mtimeMs < sinceMs) continue;
@@ -53,7 +54,7 @@ export class CodexSource implements LogSource {
       }
     }
     if (noDecoder) {
-      notes.push(`${noDecoder} compressed archived Codex session file(s) skipped: reading .zst needs Node.js 22.15 or later.`);
+      notes.push(`${noDecoder} compressed Codex session file(s) (.jsonl.zst) skipped: reading them needs Node.js 22.15 or later.`);
     }
     return { events: [...byKey.values()], stats, notes };
   }

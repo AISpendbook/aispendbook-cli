@@ -56,7 +56,10 @@ describe("mcp over stdio", () => {
 
 describe("mcp handler", () => {
   const server = new McpServer(
-    { report: async () => { throw new Error("--since must look like 7d or 2026-11-01, got \"x\""); } },
+    {
+      report: async () => { throw new Error("--since must look like 7d or 2026-11-01, got \"x\""); },
+      sync: async () => { throw new Error("Not signed in. Run: aispendbook login"); },
+    },
     { name: "aispendbook", version: "1" },
     "7d",
   );

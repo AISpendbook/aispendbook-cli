@@ -7,7 +7,7 @@ import { fixedClock, fixtureEnv, makeDeps, NOW, RecordingUploader } from "./help
 
 const ALLOWED_KEYS = new Set([
   "event_id", "occurred_at", "provider", "model", "input_tokens", "output_tokens", "cache_read_tokens",
-  "cache_write_tokens", "cache_write_1h_tokens", "feature", "project_id", "session_id", "sdk",
+  "cache_write_tokens", "cache_write_1h_tokens", "feature", "project_id", "session_id", "metadata", "sdk",
 ]);
 
 const usage: UsageEvent = {
@@ -32,6 +32,7 @@ describe("upload event shape", () => {
       feature: "claude-code",
       project_id: expect.stringMatching(/^p_[0-9a-f]{24}$/),
       session_id: expect.stringMatching(/^s_[0-9a-f]{24}$/),
+      metadata: { source: "aispendbook-cli", basis: "local-log", tool: "claude-code" },
       sdk: { name: "aispendbook-cli", version: "1.2.3" },
     });
     expect(JSON.stringify(e)).not.toMatch(/alpha|sess-1|msg_1/);
@@ -49,17 +50,18 @@ describe("sync command", () => {
   it("--dry-run sends nothing and needs no key", async () => {
     const { deps, out } = makeDeps();
     const uploader = deps.uploader as RecordingUploader;
-    expect(await runCli(["sync", "--dry-run", "--since", "30d"], deps)).toBe(0);
+    expect(await runCli(["sync", "--dry-run", "--since", "30d", "--json"], deps)).toBe(0);
     expect(uploader.calls).toHaveLength(0);
     const dry = JSON.parse(out.join("\n")) as { events: number; endpoint: string; sample: IngestEvent[] };
     expect(dry.events).toBe(11);
     expect(dry.endpoint).toBe("https://www.aispendbook.com/api/v1/ingest/batch");
   });
 
-  it("refuses to upload without a key", async () => {
+  it("refuses to upload without a sign-in or key: never anonymous", async () => {
     const { deps, err } = makeDeps();
     expect(await runCli(["sync"], deps)).toBe(2);
-    expect(err.join("")).toMatch(/ingestion key is needed/);
+    expect(err.join("")).toMatch(/Not signed in\. Run: aispendbook login/);
+    expect((deps.uploader as RecordingUploader).calls).toHaveLength(0);
   });
 
   it("uploads every request with no content fields and hashed project names, then saves state", async () => {
@@ -102,7 +104,7 @@ describe("sync command", () => {
 function fakeHttp(responses: { status: number; body?: unknown; retryAfter?: string }[]) {
   const calls: { url: string; headers: Record<string, string>; body: { events: IngestEvent[] } }[] = [];
   const http: HttpClient = async (url, init) => {
-    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body!) });
     const r = responses.shift() ?? { status: 200 };
     const n = calls[calls.length - 1]!.body.events.length;
     const body = r.body ?? { accepted: n, duplicates: 0, cross_source_duplicates: 0, rejected: [] };

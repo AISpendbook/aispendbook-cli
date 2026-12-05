@@ -41,7 +41,7 @@ export function* jsonLines(text: string, stats: SourceStats): Generator<Json> {
 }
 
 export function emptyStats(): SourceStats {
-  return { filesRead: 0, filesSkipped: 0, linesSkipped: 0, duplicates: 0 };
+  return { filesRead: 0, filesSkipped: 0, linesSkipped: 0, duplicates: 0, nonApiSkipped: 0, pathsChecked: [], pathsFound: [] };
 }
 
 /** The last path segment of a POSIX or Windows path. */
@@ -57,4 +57,19 @@ export function baseName(p: string): string {
 export function projectFromCwd(cwd: string): string {
   const m = cwd.match(/^(.*?)[\\/]\.(?:claude|codex|gemini)[\\/]worktrees[\\/]/);
   return baseName(m ? m[1] : cwd);
+}
+
+/** Record a root directory as checked, and as found when it exists. */
+export async function checkRoot(fs: { isDirectory(p: string): Promise<boolean> }, stats: SourceStats, root: string): Promise<boolean> {
+  if (!stats.pathsChecked.includes(root)) stats.pathsChecked.push(root);
+  const found = await fs.isDirectory(root);
+  if (found && !stats.pathsFound.includes(root)) stats.pathsFound.push(root);
+  return found;
+}
+
+/** Uncached input when a tool's input count includes cache reads and writes. */
+export function uncached(input: number, cacheRead: number, cacheWrite: number): { input: number; cacheRead: number; cacheWrite: number } {
+  const read = Math.min(cacheRead, input);
+  const write = Math.min(cacheWrite, input - read);
+  return { input: input - read - write, cacheRead: read, cacheWrite: write };
 }

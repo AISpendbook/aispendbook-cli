@@ -1,0 +1,7 @@
+Date,Cloud Agent ID,Automation ID,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost
+2026-11-20T10:00:00.000Z,,,Included,claude-4.5-sonnet-thinking,No,1000,200,5000,300,6500,Included
+2026-11-20T10:05:00.000Z,,,Usage-based,gpt-5,No,0,"1,500",0,100,1600,$0.02
+2026-11-20T10:05:00.000Z,,,Usage-based,gpt-5,No,0,"1,500",0,100,1600,$0.02
+2026-11-20T10:06:00.000Z,,,Errored,auto,No,0,0,0,0,0,Free
+2026-11-20T10:07:00.000Z,,,Included,auto,No,1,2,3,4,99,Included
+not a date,,,Included,auto,No,1,2,3,4,10,Included

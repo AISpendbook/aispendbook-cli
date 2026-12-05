@@ -1,0 +1,1 @@
+{"id":"msg_j2","sessionID":"ses_j","role":"assistant","time":{"created":1795251200000},"parentID":"msg_u2","modelID":"gpt-5.3-codex","providerID":"openai","mode":"build","agent":"build","path":{"cwd":"/Users/me/code/delta","root":"/Users/me/code/delta"},"cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":0,"write":0}}}
