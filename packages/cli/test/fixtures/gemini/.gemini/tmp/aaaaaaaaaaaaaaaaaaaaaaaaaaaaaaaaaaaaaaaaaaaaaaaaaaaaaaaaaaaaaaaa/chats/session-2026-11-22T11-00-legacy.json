@@ -1,0 +1,11 @@
+{
+  "sessionId": "gem-legacy",
+  "projectHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "startTime": "2026-11-22T11:00:00.000Z",
+  "lastUpdated": "2026-11-22T11:00:05.000Z",
+  "messages": [
+    { "id": "lu1", "timestamp": "2026-11-22T11:00:01.000Z", "type": "user", "content": "SECRET_PROMPT_TEXT" },
+    { "id": "lg1", "timestamp": "2026-11-22T11:00:02.000Z", "type": "gemini", "model": "gemini-2.5-pro", "content": "SECRET_RESPONSE_TEXT",
+      "tokens": { "input": 100, "output": 10, "cached": 0, "thoughts": 0, "tool": 0, "total": 110 } }
+  ]
+}

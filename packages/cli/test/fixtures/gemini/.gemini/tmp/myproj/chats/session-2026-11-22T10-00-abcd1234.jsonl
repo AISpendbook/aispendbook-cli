@@ -1,0 +1,9 @@
+{"sessionId":"gem-sess-1","projectHash":"0000","startTime":"2026-11-22T10:00:00.000Z","lastUpdated":"2026-11-22T10:00:00.000Z","kind":"main","directories":["/Users/me/code/myproj"]}
+{"id":"u1","timestamp":"2026-11-22T10:00:01.000Z","type":"user","content":[{"text":"SECRET_PROMPT_TEXT"}]}
+{"id":"g1","timestamp":"2026-11-22T10:00:02.000Z","type":"gemini","model":"gemini-3.5-flash","content":[{"text":"SECRET_RESPONSE_TEXT"}],"tokens":{"input":1000,"output":200,"cached":600,"thoughts":50,"tool":10,"total":1260}}
+{"$set":{"lastUpdated":"2026-11-22T10:00:03.000Z"}}
+{"id":"g1","timestamp":"2026-11-22T10:00:02.000Z","type":"gemini","model":"gemini-3.5-flash","content":[{"text":"SECRET_RESPONSE_TEXT"}],"tokens":{"input":1000,"output":300,"cached":600,"thoughts":50,"tool":10,"total":1360}}
+{"id":"g2","timestamp":"2026-11-22T10:05:00.000Z","type":"gemini","model":"gemini-unknown-x","content":"SECRET","tokens":{"input":20,"output":5,"cached":0,"thoughts":0,"tool":0,"total":25}}
+{"id":"i1","timestamp":"2026-11-22T10:06:00.000Z","type":"info","content":"note"}
+{"$rewindTo":"g2"}
+not json

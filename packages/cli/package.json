@@ -1,0 +1,45 @@
+{
+  "name": "@aispendbook/cli",
+  "version": "0.1.0",
+  "description": "Report the token usage and API-equivalent cost of Claude Code, Codex CLI and Gemini CLI from their local logs, compare before and after a change, audit prompt caching, install the AI Spendbook savings skill, and optionally sync the counts to AI Spendbook.",
+  "license": "MIT",
+  "author": "AI Spendbook",
+  "homepage": "https://aispendbook.com",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "tokens",
+    "cost",
+    "finops",
+    "mcp"
+  ],
+  "type": "module",
+  "bin": {
+    "aispendbook": "dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.3"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^6.0.3",
+    "vite": "^7.3.0",
+    "vitest": "5.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
