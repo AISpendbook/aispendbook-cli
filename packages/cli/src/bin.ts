@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { httpAuthorizationServer } from "./auth.js";
 import { packageVersion, runCli } from "./cli.js";
+import { detectCommand, setCommand } from "./command.js";
 import {
   fetchHttp, LoopbackReceiver, NodeFileSystem, NodeSqliteReader, processOutput, realSleeper, systemClock, SystemBrowserOpener,
 } from "./node-impl.js";
@@ -11,6 +12,8 @@ import { CatalogPriceBook, loadPriceFile } from "./pricing.js";
 import { HttpComparisonPoster, HttpUploader } from "./sync.js";
 import { runTui } from "./tui.js";
 import { HttpWorkspaceApi } from "./workspace.js";
+
+setCommand(detectCommand(process.env, process.argv[1]));
 
 const code = await runCli(process.argv.slice(2), {
   env: process.env,
@@ -31,7 +34,7 @@ const code = await runCli(process.argv.slice(2), {
   stdin: process.stdin,
   stdout: process.stdout,
   interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
-  tui: (app) => runTui(app, process.stdin, process.stdout),
+  tui: (app, login) => runTui(app, process.stdin, process.stdout, login),
   version: packageVersion(),
 });
 process.exitCode = code;

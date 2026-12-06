@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Hints name a command you can type: started with `npx`, they say `npx -y @aispendbook/cli login`
+  (and so on) instead of `aispendbook login`, which is not installed in that case. `--help` says how.
+- Interactive view: press `l` to sign in from inside it (browser sign-in), then `s` to sync.
+- Interactive view: "Reading local logs..." shows once while loading.
+
 ## 0.2.0
 
 - New local readers, each only where the tool records real per-request token counts: opencode

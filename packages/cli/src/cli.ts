@@ -18,6 +18,7 @@ import { FileSavingsState, FileSkillInstaller } from "./savings.js";
 import { ClaudePromptChainSource } from "./sources/claude-prefix.js";
 import type { ComparisonPoster } from "./sync.js";
 import { TOOLS, type Output, type ToolId } from "./types.js";
+import { cmd, INSTALLED_COMMAND } from "./command.js";
 
 export interface CliDeps extends AppDeps {
   poster: ComparisonPoster;
@@ -29,7 +30,7 @@ export interface CliDeps extends AppDeps {
   /** True when stdin and stdout are a terminal: running with no arguments opens the TUI. */
   interactive: boolean;
   /** The interactive TUI; absent in tests and non-terminal runs. */
-  tui?: (app: App) => Promise<number>;
+  tui?: (app: App, login: () => Promise<number>) => Promise<number>;
 }
 
 export function packageVersion(): string {
@@ -168,7 +169,7 @@ async function comparePeriods(values: Record<string, string | boolean | string[]
     source = "split";
   } else if (str("marker")) {
     const at = state.markers[str("marker")!];
-    if (!at) throw new UsageError(`No marker named "${str("marker")}". Set one with: aispendbook marker add NAME`);
+    if (!at) throw new UsageError(`No marker named "${str("marker")}". Set one with: ${cmd("marker add NAME")}`);
     split = new Date(at);
     source = `marker ${str("marker")}`;
   } else if (state.skill.installedAt) {
@@ -193,7 +194,7 @@ async function compare(values: Record<string, string | boolean | string[] | unde
   const app = new App(deps, { api: values.api as string | undefined, key: values.key as string | undefined });
   const cfg = app.config;
   const cred = values.sync ? await app.credential() : null;
-  if (values.sync && !cred) throw new UsageError(`--sync needs a sign-in (aispendbook login) or an ingestion key (--key afk_... or ${ENV.ingestionKey}).`);
+  if (values.sync && !cred) throw new UsageError(`--sync needs a sign-in (${cmd("login")}) or an ingestion key (--key afk_... or ${ENV.ingestionKey}).`);
   const usage = await collectUsage(app.sources(tools(values.source as string[] | undefined)), { since: periods.before.since, until: periods.after.until });
   const c = compareUsage(usage.events, deps.prices, periods, { minSessions, workShift: DEFAULTS.compareWorkShift });
   deps.output.out(values.json ? JSON.stringify({ ...c, cost_unit: "USD micros" }, null, 2) : formatComparison(c));
@@ -240,7 +241,7 @@ async function skill(args: string[], deps: CliDeps): Promise<number> {
       deps.output.out(
         `Installed the savings skill (${r.files} file(s)) in ${r.path}. ` +
           (r.alreadyInstalled ? `Kept the first install time, ${r.installedAt}.` : `Install time recorded: ${r.installedAt}.`) +
-          " Start a new Claude Code session to load it. Compare later with: aispendbook report --compare",
+          " Start a new Claude Code session to load it. Compare later with: " + cmd("report --compare"),
       );
       return 0;
     }
@@ -278,7 +279,7 @@ async function marker(args: string[], deps: CliDeps): Promise<number> {
     const at = values.at ? parsePoint(values.at, deps.clock.now(), "--at") : deps.clock.now();
     s.markers[name] = at.toISOString();
     await store.save(s);
-    deps.output.out(`Marker ${name} set at ${s.markers[name]}. Compare with: aispendbook report --compare --marker ${name}`);
+    deps.output.out(`Marker ${name} set at ${s.markers[name]}. Compare with: ${cmd(`report --compare --marker ${name}`)}`);
     return 0;
   }
   if (action === "remove") {
@@ -324,7 +325,7 @@ async function doctor(args: string[], deps: CliDeps): Promise<number> {
 
 async function importCmd(args: string[], deps: CliDeps): Promise<number> {
   const { values, positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: { json: { type: "boolean" } } });
-  if (positionals.length !== 1) throw new UsageError("Use: aispendbook import FILE");
+  if (positionals.length !== 1) throw new UsageError(`Use: ${cmd("import FILE")}`);
   const r = await new App(deps).importFile(positionals[0]!);
   if (values.json) {
     deps.output.out(JSON.stringify(r, null, 2));
@@ -353,7 +354,7 @@ async function login(args: string[], deps: CliDeps): Promise<number> {
   } catch {
     who = "";
   }
-  deps.output.out(`Signed in${who} (${a.scope}). The token is saved in ${new FileAuthStore(deps.fs, app.config.stateDir).path}, readable by you only. Send usage with: aispendbook sync`);
+  deps.output.out(`Signed in${who} (${a.scope}). The token is saved in ${new FileAuthStore(deps.fs, app.config.stateDir).path}, readable by you only. Send usage with: ${cmd("sync")}`);
   return 0;
 }
 
@@ -369,7 +370,7 @@ async function whoami(args: string[], deps: CliDeps): Promise<number> {
   const app = new App(deps, { api: values.api });
   const id = await app.whoami();
   if (!id) {
-    deps.output.out(values.json ? JSON.stringify({ signed_in: false }) : "Not signed in. Run: aispendbook login");
+    deps.output.out(values.json ? JSON.stringify({ signed_in: false }) : `Not signed in. Run: ${cmd("login")}`);
     return 1;
   }
   deps.output.out(values.json ? JSON.stringify({ signed_in: true, api: app.config.apiBase, ...id }, null, 2)
@@ -417,22 +418,29 @@ async function mcp(deps: CliDeps): Promise<number> {
   return 0;
 }
 
+/** HELP, plus how to type the commands when the CLI was started with npx (no `aispendbook` installed). */
+export function help(): string {
+  const prefix = cmd("").trim();
+  if (prefix === INSTALLED_COMMAND) return HELP;
+  return `${HELP}\nStarted with npx: type "${prefix}" where the lines above say "${INSTALLED_COMMAND}", or install the command with: npm install -g @aispendbook/cli\n`;
+}
+
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const [command, ...rest] = argv;
   try {
     if (rest.includes("--help") && command !== undefined && !["skill", "marker"].includes(command)) {
-      deps.output.out(HELP);
+      deps.output.out(help());
       return 0;
     }
     switch (command) {
       case undefined:
-        if (deps.interactive && deps.tui) return await deps.tui(new App(deps));
-        deps.output.out(HELP);
+        if (deps.interactive && deps.tui) return await deps.tui(new App(deps), () => login([], deps));
+        deps.output.out(help());
         return 0;
       case "help":
       case "--help":
       case "-h":
-        deps.output.out(HELP);
+        deps.output.out(help());
         return 0;
       case "--version":
       case "-v":

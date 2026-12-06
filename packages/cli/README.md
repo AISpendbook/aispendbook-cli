@@ -13,7 +13,12 @@ later (`node:sqlite`); compressed Codex sessions need 22.15 or later.
 npx -y @aispendbook/cli            # interactive view in a terminal
 npx -y @aispendbook/cli report     # the plain table
 npx -y @aispendbook/cli doctor     # only the coverage: which tools were found and what was counted
+npx -y @aispendbook/cli login      # sign in, then: npx -y @aispendbook/cli sync
 ```
+
+The command examples below say `aispendbook`. That command exists once you install it with
+`npm install -g @aispendbook/cli`; without installing, type `npx -y @aispendbook/cli` in its place.
+In the interactive view, press `l` to sign in and `s` to sync.
 
 ## What it reads
 

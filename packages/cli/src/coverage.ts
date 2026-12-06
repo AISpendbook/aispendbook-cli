@@ -6,6 +6,7 @@ import type { NoTokenTool } from "./config.js";
 import type { PriceBook } from "./pricing.js";
 import type { CollectedUsage } from "./report.js";
 import { IMPORT_TOOLS, type FileSystem, type ToolId } from "./types.js";
+import { cmd } from "./command.js";
 
 export const TOOL_NAMES: Record<ToolId, string> = {
   "claude-code": "Claude Code",
@@ -120,7 +121,7 @@ export function formatCoverage(c: Coverage): string {
   }
   const imports = c.tools.filter((t) => t.kind === "import" && !t.found);
   if (imports.length === c.tools.filter((t) => t.kind === "import").length && imports.length) {
-    out.push("  Imports: none (add official usage exports with: aispendbook import <file>)");
+    out.push(`  Imports: none (add official usage exports with: ${cmd("import <file>")})`);
   }
   if (c.installedWithoutTokens.length) {
     out.push("Installed, but no token counts are stored locally:");

@@ -15,6 +15,7 @@ import { join } from "node:path";
 
 import { DEFAULTS } from "./config.js";
 import type { Clock, FileSystem, HttpClient } from "./types.js";
+import { cmd } from "./command.js";
 
 export const SCOPES = "workspace.read spend.write";
 
@@ -213,7 +214,7 @@ export class AuthService {
       this.d.say(`${opened ? "Opened your browser to sign in. If it did not open, visit" : "Open this address to sign in"}:\n  ${url.toString()}`);
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new AuthError("Sign-in timed out. Run aispendbook login again.")), timeoutMs);
+        timer = setTimeout(() => reject(new AuthError(`Sign-in timed out. Run ${cmd("login")} again.`)), timeoutMs);
       });
       const r = await Promise.race([cb.result, timeout]).finally(() => clearTimeout(timer));
       if (r.error) throw new AuthError(`Sign-in was not completed: ${r.error}.`);

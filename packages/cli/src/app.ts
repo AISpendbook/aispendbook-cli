@@ -20,6 +20,7 @@ import { OpencodeSource } from "./sources/opencode.js";
 import { SyncStateStore, toIngestEvent, type IngestEvent, type Uploader, type UploadResult } from "./sync.js";
 import { IMPORT_TOOLS, type Clock, type FileSystem, type LogSource, type SqliteReader, type ToolId, type UsageEvent } from "./types.js";
 import { coverageBody, type Identity, type WorkspaceApi } from "./workspace.js";
+import { cmd } from "./command.js";
 
 export interface AppDeps {
   env: Env;
@@ -161,7 +162,7 @@ export class App {
     if (!/^https?:\/\//.test(cfg.apiBase)) throw new UsageError("--api must start with https:// or http://");
     const cred = await this.credential();
     if (!o.dryRun && !cred) {
-      throw new UsageError(`Not signed in. Run: aispendbook login (or pass --key afk_... / set ${ENV.ingestionKey}). Nothing is synced anonymously.`);
+      throw new UsageError(`Not signed in. Run: ${cmd("login")} (or pass --key afk_... / set ${ENV.ingestionKey}). Nothing is synced anonymously.`);
     }
     const now = this.deps.clock.now();
     const state = new SyncStateStore(this.deps.fs, cfg.stateDir);

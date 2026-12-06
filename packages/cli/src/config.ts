@@ -3,6 +3,7 @@
  * flag or an environment variable. Nothing else in the package reads process.env.
  */
 import { join } from "node:path";
+import { cmd } from "./command.js";
 
 export const DEFAULTS = {
   apiBase: "https://www.aispendbook.com",
@@ -144,17 +145,17 @@ function noTokenTools(env: Env, home: string, platform: string): NoTokenTool[] {
   const zed = platform === "darwin" ? join(app, "Zed")
     : platform === "win32" ? join(nonEmpty(env[ENV.localAppData]) ?? join(home, "AppData", "Local"), "Zed")
     : join(nonEmpty(env[ENV.xdgDataHome]) ?? join(home, ".local", "share"), "zed");
-  const providerExport = "If it calls your own API key, export that provider's usage report and run: aispendbook import <file>.";
+  const providerExport = `If it calls your own API key, export that provider's usage report and run: ${cmd("import <file>")}.`;
   return [
     {
       tool: "cursor", name: "Cursor", paths: [join(app, "Cursor", "User", "globalStorage")],
       reason: "its local per-message token fields (state.vscdb tokenCount) are almost always zero; Cursor says they are not a source of truth",
-      howTo: "Export the usage CSV at cursor.com/dashboard (Usage, Export CSV), then run: aispendbook import <file>.",
+      howTo: `Export the usage CSV at cursor.com/dashboard (Usage, Export CSV), then run: ${cmd("import <file>")}.`,
     },
     {
       tool: "github-copilot", name: "GitHub Copilot (VS Code)", paths: ext("github.copilot-chat"),
       reason: "chat sessions keep token counts for some requests only (none on cancelled and some agent-mode requests)",
-      howTo: "Download the AI usage report CSV from GitHub billing (AI usage), then run: aispendbook import <file>.",
+      howTo: `Download the AI usage report CSV from GitHub billing (AI usage), then run: ${cmd("import <file>")}.`,
     },
     {
       tool: "windsurf", name: "Windsurf / Devin Desktop", paths: [join(app, "Windsurf"), join(home, ".codeium", "windsurf")],
