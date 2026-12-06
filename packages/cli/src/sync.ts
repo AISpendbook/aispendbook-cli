@@ -79,6 +79,8 @@ export interface UploadOptions {
   batchSize: number;
   maxRetries: number;
   maxRetryWaitMs: number;
+  /** Called after each batch is accepted, with batches sent and the total. */
+  onBatch?: (sent: number, total: number) => void;
 }
 
 export interface UploadResult {
@@ -159,6 +161,7 @@ export class HttpUploader implements Uploader {
             return result;
           }
           result.batchesSent++;
+          o.onBatch?.(result.batchesSent, Math.ceil(events.length / o.batchSize));
           result.accepted += r.accepted ?? 0;
           result.duplicates += r.duplicates ?? 0;
           result.crossSourceDuplicates += r.cross_source_duplicates ?? 0;

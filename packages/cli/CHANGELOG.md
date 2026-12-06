@@ -6,6 +6,9 @@
   (and so on) instead of `aispendbook login`, which is not installed in that case. `--help` says how.
 - Interactive view: press `l` to sign in from inside it (browser sign-in), then `s` to sync.
 - Interactive view: "Reading local logs..." shows once while loading.
+- `sync` shows its progress in a terminal: reading the logs, then batches sent with a percent and
+  about how many records, on one line that is cleared before the summary. The interactive view
+  shows the same line.
 
 ## 0.2.0
 

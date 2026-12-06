@@ -165,3 +165,21 @@ describe("HttpUploader", () => {
     expect(retryAfterMs(null, NOW)).toBeNull();
   });
 });
+
+describe("sync progress", () => {
+  it("reports each accepted batch with the total", async () => {
+    const { http } = fakeHttp([]);
+    const seen: [number, number][] = [];
+    await new HttpUploader(http, { sleep: async () => {} }, fixedClock).upload(five, { ...opts, onBatch: (s, t) => void seen.push([s, t]) });
+    expect(seen).toEqual([[1, 3], [2, 3], [3, 3]]);
+  });
+
+  it("formats the status line with a percent and a record estimate", async () => {
+    const { formatProgress } = await import("../src/cli.js");
+    expect(formatProgress({ stage: "reading" })).toBe("Reading local logs...");
+    expect(formatProgress({ stage: "sending", batchesSent: 12, batches: 61, records: 30001 }))
+      .toBe("Sending 12 of 61 batches (19%), about 5,902 of 30,001 records");
+    expect(formatProgress({ stage: "sending", batchesSent: 61, batches: 61, records: 30001 }))
+      .toBe("Sending 61 of 61 batches (100%), about 30,001 of 30,001 records");
+  });
+});

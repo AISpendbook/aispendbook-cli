@@ -112,4 +112,6 @@ export type HttpClient = (
 export interface Output {
   out(text: string): void;
   err(text: string): void;
+  /** One status line rewritten in place (terminals only); "" clears it. Absent: no progress shown. */
+  progress?(text: string): void;
 }

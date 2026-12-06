@@ -50,7 +50,13 @@ export interface SyncOptions {
   dryRun: boolean;
   key?: string;
   api?: string;
+  onProgress?: (p: SyncProgress) => void;
 }
+
+/** Where a sync is: reading the local logs, then sending batches. */
+export type SyncProgress =
+  | { stage: "reading" }
+  | { stage: "sending"; batchesSent: number; batches: number; records: number };
 
 export interface SentRow {
   day: string;
@@ -175,6 +181,7 @@ export class App {
     const oldest = new Date(now.getTime() - DEFAULTS.maxEventAgeDays * 86_400_000);
     if (range.since < oldest) range = { ...range, since: oldest };
 
+    o.onProgress?.({ stage: "reading" });
     const { usage, coverage } = await this.collect(range, o.source);
     const kept = usage.events.filter((e) => e.occurredAt <= now);
     const events = kept.map((e) => toIngestEvent(e, { plainProjectNames: o.plainProjectNames, version: this.deps.version }));
@@ -185,9 +192,11 @@ export class App {
     };
     if (o.dryRun || !cred) return outcome;
     if (events.length) {
+      o.onProgress?.({ stage: "sending", batchesSent: 0, batches: outcome.batches, records: events.length });
       outcome.result = await this.deps.uploader.upload(events, {
         apiBase: cfg.apiBase, ingestPath: DEFAULTS.ingestPath, key: cred.token, batchSize: DEFAULTS.batchSize,
         maxRetries: DEFAULTS.maxRetries, maxRetryWaitMs: DEFAULTS.maxRetryWaitMs,
+        onBatch: (batchesSent, batches) => o.onProgress?.({ stage: "sending", batchesSent, batches, records: events.length }),
       });
       if (outcome.result.error) return outcome;
     }

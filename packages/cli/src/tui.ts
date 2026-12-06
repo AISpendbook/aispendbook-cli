@@ -9,6 +9,7 @@ import type { App, SyncOutcome } from "./app.js";
 import { formatCoverage, type Coverage } from "./coverage.js";
 import { formatUsd } from "./pricing.js";
 import type { Grouping, Report } from "./report.js";
+import { formatProgress } from "./cli.js";
 import { cmd } from "./command.js";
 
 export interface TuiState {
@@ -124,7 +125,13 @@ export async function runTui(
           draw();
           if (go) {
             try {
-              const o = await app.sync({ source: null, plainProjectNames: false, dryRun: false });
+              const o = await app.sync({
+                source: null, plainProjectNames: false, dryRun: false,
+                onProgress: (p) => {
+                  state = { ...state, message: formatProgress(p) };
+                  draw();
+                },
+              });
               const r = o.result;
               await reload(r ? `Sent: ${r.accepted} written, ${r.duplicates + r.crossSourceDuplicates} already in the workspace, ${r.rejected} rejected.${r.error ? ` Stopped: ${r.error}` : ""}` : "Nothing to send.");
             } catch (e) {

@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 
 import { join } from "node:path";
 
-import { App, formatSentRows, UsageError, type AppDeps, type SyncOutcome } from "./app.js";
+import { App, formatSentRows, UsageError, type AppDeps, type SyncOutcome, type SyncProgress } from "./app.js";
 import { AuthService, FileAuthStore } from "./auth.js";
 import { auditCaching, formatAudit } from "./cache-audit.js";
 import { compareUsage, formatComparison, toSavingsSummary, type ComparePeriods } from "./compare.js";
@@ -378,6 +378,14 @@ async function whoami(args: string[], deps: CliDeps): Promise<number> {
   return 0;
 }
 
+/** The status line while a sync runs, e.g. "Sending 12 of 61 batches (20%), about 6,000 of 30,001 records". */
+export function formatProgress(p: SyncProgress): string {
+  if (p.stage === "reading") return "Reading local logs...";
+  const pct = p.batches ? Math.floor((p.batchesSent / p.batches) * 100) : 100;
+  const done = Math.min(p.records, Math.round((p.batchesSent / Math.max(1, p.batches)) * p.records));
+  return `Sending ${p.batchesSent} of ${p.batches} batches (${pct}%), about ${done.toLocaleString("en-US")} of ${p.records.toLocaleString("en-US")} records`;
+}
+
 export function formatSync(o: SyncOutcome): string {
   const out = [
     `${o.dryRun ? "Would send" : "Sending"} ${o.events} record(s) since ${o.since} to ${o.endpoint} in ${o.batches} batch(es).`,
@@ -405,9 +413,16 @@ async function sync(args: string[], deps: CliDeps): Promise<number> {
   });
   const names = values["project-names"] ?? "hashed";
   if (names !== "hashed" && names !== "plain") throw new UsageError("--project-names must be hashed or plain");
-  const o = await new App(deps, { api: values.api, key: values.key }).sync({
-    since: values.since, source: tools(values.source), plainProjectNames: names === "plain", dryRun: values["dry-run"] === true,
-  });
+  const progress = values.json ? undefined : deps.output.progress?.bind(deps.output);
+  let o: SyncOutcome;
+  try {
+    o = await new App(deps, { api: values.api, key: values.key }).sync({
+      since: values.since, source: tools(values.source), plainProjectNames: names === "plain", dryRun: values["dry-run"] === true,
+      onProgress: progress ? (p) => progress(formatProgress(p)) : undefined,
+    });
+  } finally {
+    progress?.("");
+  }
   deps.output.out(values.json ? JSON.stringify(o, null, 2) : formatSync(o));
   return o.result?.error ? 1 : 0;
 }

@@ -173,4 +173,5 @@ export const fetchHttp: HttpClient = async (url, init) => {
 export const processOutput: Output = {
   out: (t) => process.stdout.write(t.endsWith("\n") ? t : `${t}\n`),
   err: (t) => process.stderr.write(t.endsWith("\n") ? t : `${t}\n`),
+  progress: process.stderr.isTTY ? (t) => process.stderr.write(`\r\u001b[2K${t}`) : undefined,
 };
