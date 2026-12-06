@@ -1,6 +1,6 @@
 {
   "name": "@aispendbook/cli",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Report the token usage and API-equivalent cost of Claude Code, Codex, Gemini CLI, opencode, goose and Cline from their local logs, import Cursor, GitHub Copilot, Anthropic and OpenAI usage exports, show which tools are covered, compare before and after a change, audit prompt caching, and sync the counts to your AI Spendbook workspace after signing in.",
   "license": "MIT",
   "author": "AI Spendbook",
