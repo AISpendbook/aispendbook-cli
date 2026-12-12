@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3
+
+- Pricing: a context-window marker on the model id (Claude Code's `claude-opus-5-5[1m]`) is ignored when matching the price sheet. Before, such ids matched the older `claude-opus-5` and were priced at its rates.
+- Pricing: an unknown minor version followed by a marker or other non-letter (for example `claude-opus-5-9[1m]`) is left unpriced instead of falling back to an older model.
+
 ## 0.2.2
 
 - `sync` shows its progress in a terminal: reading the logs, then batches sent with a percent and

@@ -19,6 +19,8 @@ describe("model matching", () => {
     ["anthropic", "us.anthropic.claude-opus-4-5-20251101-v1:0", "claude-opus-4-5"],
     ["anthropic", "claude-opus-4-0", "claude-opus-4"],
     ["anthropic", "claude-opus-5-5", "claude-opus-5-5"],
+    ["anthropic", "claude-opus-5-5[1m]", "claude-opus-5-5"], // Claude Code's 1M-context marker
+    ["anthropic", "claude-opus-5-5-20261101[1m]", "claude-opus-5-5"],
     ["openai", "gpt-5.3-codex", "gpt-5.3-codex"],
     ["google", "gemini-3.1-pro", "gemini-3.1-pro-preview"],
   ])("%s %s -> %s", (provider, raw, id) => {
@@ -28,6 +30,7 @@ describe("model matching", () => {
   it.each([
     ["anthropic", "claude-mystery-9"],
     ["anthropic", "claude-sonnet-4-9"], // another minor version, not a snapshot of claude-sonnet-4
+    ["anthropic", "claude-opus-5-9[1m]"], // unknown minor version: never falls back to claude-opus-5
     ["openai", "gpt-6.2-sol-mini"], // a different model, never the parent's price
     ["openai", "gpt-reserve"],
   ])("%s %s is unpriced", (provider, raw) => {

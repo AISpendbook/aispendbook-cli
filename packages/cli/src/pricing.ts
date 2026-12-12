@@ -67,7 +67,10 @@ const PREFIXES = [
 ];
 const DATE_SUFFIX = /(-\d{8}|-\d{4}-\d{2}-\d{2}|@\d{8}|-latest|-preview-\d{2}-\d{2})$/;
 const VERSION_SUFFIX = /(-v\d+(:\d+)?|:\d+)$/;
-const MINOR_VERSION = /^-\d{1,2}(-|$)/;
+// Any separator other than a letter or digit ends it: "claude-opus-5-5[1m]" is not a snapshot of "claude-opus-5".
+const MINOR_VERSION = /^-\d{1,2}(?![a-z0-9])/;
+// A context-window marker some tools append to the model id ("claude-opus-5-5[1m]"); never part of the model.
+const CONTEXT_MARKER = /\[\d+[km]\]$/;
 const DISTINCT_MODEL_WORDS = new Set([
   "realtime", "audio", "transcribe", "tts", "search", "diarize", "translate", "whisper", "speech", "live",
   "embedding", "embed", "image", "video", "research", "codex", "mini", "nano", "pro",
@@ -86,7 +89,7 @@ export function canonModel(raw: string): string {
       }
     }
   }
-  return s;
+  return s.replace(CONTEXT_MARKER, "").trim();
 }
 
 /** Divide by 10^6 with round-half-even, as the API's round_micros does. */
