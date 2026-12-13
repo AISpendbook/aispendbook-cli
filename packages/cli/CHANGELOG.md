@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4
+
+- Pricing: GPT-6.3 Astra (`gpt-6.3-astra`) is priced at OpenAI's list rates, the same as GPT-6.2 Astra. Before, its usage showed as unpriced.
+
 ## 0.2.3
 
 - Pricing: a context-window marker on the model id (Claude Code's `claude-opus-5-5[1m]`) is ignored when matching the price sheet. Before, such ids matched the older `claude-opus-5` and were priced at its rates.
