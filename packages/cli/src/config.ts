@@ -50,6 +50,76 @@ export const DEFAULTS = {
 } as const;
 
 /**
+ * `aispendbook local`: local and self-hosted model servers. Every limit, interval and default of the
+ * reader, the proxy, the local report and the capacity sync is named here.
+ */
+export const LOCAL = {
+  /** Under the state directory: per-minute rows, proxy heartbeats and the capacity sync state. */
+  dirName: "local",
+  minutesFileName: "minutes.jsonl",
+  heartbeatsFileName: "heartbeats.jsonl",
+  syncStateFileName: "sync-state.json",
+  /** Rows and heartbeats older than this are removed when the proxy starts and every hour after. */
+  retentionDays: 30,
+  pruneIntervalMs: 60 * 60_000,
+  /** Detection only ever probes this host (plus --url overrides). */
+  probeHost: "127.0.0.1",
+  probeTimeoutMs: 1_500,
+  probeMaxBytes: 4 * 1024 * 1024,
+  proxyListen: "127.0.0.1:11435",
+  /** Ollama's documented default address (https://docs.ollama.com/faq). */
+  proxyTarget: "http://127.0.0.1:11434",
+  /** Closed minutes are written to disk this often. */
+  flushIntervalMs: 5_000,
+  /** The proxy writes a heartbeat (and checks that the server answers) this often: at least once a minute. */
+  heartbeatIntervalMs: 30_000,
+  upstreamProbeTimeoutMs: 2_000,
+  /** Response parsing limits: a whole JSON body up to maxBody, else only its last tailBytes; lines up to maxLine. */
+  parseMaxBodyBytes: 8 * 1024 * 1024,
+  parseTailBytes: 64 * 1024,
+  parseMaxLineBytes: 1024 * 1024,
+  /** On sync, minutes this far before the last one sent are sent again (a resend replaces, never adds). */
+  syncOverlapMinutes: 10,
+  /** One capacity POST is given up (and retried) after this long. */
+  syncPostTimeoutMs: 30_000,
+  /** --sync-every: the shortest interval allowed. */
+  minSyncEveryMs: 60_000,
+  capacityPath: "/api/v1/ingest/capacity",
+  heartbeatPath: "/api/v1/ingest/capacity/heartbeat",
+  /** MAX_SAMPLES_PER_REQUEST in services/api/app/finance/capacity_samples.py. */
+  maxSamplesPerRequest: 2_000,
+  reportSince: "24h",
+  /** `local check`: how long one TCP connection attempt may take. */
+  checkTimeoutMs: 1_000,
+  /** Label limits of the capacity sample contract (MAX_LABEL_CHARS, service_class, priority range). */
+  maxLabelChars: 200,
+  maxClassChars: 64,
+  priorityMin: -1000,
+  priorityMax: 1000,
+  /** Busiest hours listed in the local report. */
+  reportTopHours: 5,
+  /**
+   * `local forward`: engine /metrics snapshots to POST {api}/api/v1/ingest/push/{connection_id}. The limits
+   * mirror services/api/app/core/config.py: capacity_engine_max_snapshots_per_push (30),
+   * capacity_engine_max_snapshot_bytes (2,000,000), max_request_body_bytes (5 MiB) and
+   * capacity_engine_max_interval_seconds (150: two snapshots further apart only reset the baseline, so
+   * the longest --every leaves room for a slow read).
+   */
+  pushPathPrefix: "/api/v1/ingest/push/",
+  forwardEveryMs: 60_000,
+  forwardMinEveryMs: 10_000,
+  forwardMaxEveryMs: 120_000,
+  forwardReadTimeoutMs: 10_000,
+  forwardMaxSnapshotsPerPost: 30,
+  forwardMaxSnapshotBytes: 2_000_000,
+  forwardMaxPostBytes: 4 * 1024 * 1024,
+  /** Snapshots kept while the API cannot be reached; the oldest are dropped past this. */
+  forwardMaxQueueBytes: 64 * 1024 * 1024,
+  /** The Prometheus text format (https://prometheus.io/docs/instrumenting/exposition_formats/). */
+  metricsAccept: "text/plain; version=0.0.4",
+} as const;
+
+/**
  * Prompt caching facts used by the cache audit, from Anthropic's prompt caching page
  * (read on CACHE_FACTS.observedAt). Prices themselves come from prices.json, per model and date.
  */
@@ -73,6 +143,8 @@ export const ENV = {
   ingestionKey: "AISPENDBOOK_INGESTION_KEY",
   apiBase: "AISPENDBOOK_API",
   home: "AISPENDBOOK_HOME", // directory of the sync state file
+  deployment: "AISPENDBOOK_DEPLOYMENT", // `local proxy` and `local sync`: the workspace deployment id
+  connection: "AISPENDBOOK_CONNECTION", // `local forward`: the engine metrics connection id
   claudeConfigDir: "CLAUDE_CONFIG_DIR", // Claude Code's own variable (comma-separated list allowed)
   codexHome: "CODEX_HOME", // Codex CLI's own variable
   geminiHome: "GEMINI_CLI_HOME", // Gemini CLI's home override (holds .gemini)

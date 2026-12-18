@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0
+
+- `aispendbook local` (and `local status`): finds Ollama, llama.cpp `llama-server`, vLLM, SGLang and
+  LM Studio on 127.0.0.1 at their documented default ports (or `--url`) and shows the runtime, loaded
+  models with their sizes, engine metrics where the server exposes them (`--interval` for the change
+  per second) and the machine's RAM. Read-only.
+- `aispendbook local proxy`: a pass-through proxy in front of Ollama or any OpenAI-compatible server.
+  Streams unbuffered, listens on loopback only (`--allow-lan` to change, with a warning), refuses
+  non-loopback `Host` headers, fails open, and records per minute busy time (at least one request in
+  flight), requests, failures, tokens in and out, most requests at once and model load time, with
+  class, tenant and priority tags from `X-Spendbook-*` headers (removed before forwarding) or flags.
+  Prompts and responses are never stored or sent.
+- `aispendbook local report`: per-hour or per-minute busy share, tokens, failures, concurrency,
+  proxy uptime and the busiest hour, from local files only (`~/.aispendbook/local`, 0600, 30 days).
+- `aispendbook local sync --deployment ID`: sends per-minute capacity samples and a heartbeat to
+  `/api/v1/ingest/capacity` with the sign-in or an ingestion key; resends replace. `--dry-run` prints
+  the exact JSON. `local proxy --sync-every 5m` sends while running.
+- `aispendbook local check`: says whether a model server is open to your network or loopback only,
+  and whether it answers without authentication. Exits 1 when one is open.
+- `aispendbook local fields`: every field a sync can send. A test pins the list and proves no prompt or
+  response text reaches a payload.
+- `aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID`: reads the engine's
+  Prometheus `/metrics` on this machine every `--every` (default 60s) and posts the text unchanged to
+  `POST /api/v1/ingest/push/{connection}` as `{"snapshots": [{"at", "text"}]}`, or `{"at", "up": false}`
+  when a read fails. Ingestion key only (the push endpoint does not take a sign-in). Loopback URLs only
+  unless `--allow-lan`; up to 30 snapshots per post; snapshots wait in memory and are retried with
+  backoff on network errors, 429 and 5xx; a wrong key or connection stops it. `--dry-run` prints the
+  exact body.
+
 ## 0.2.4
 
 - Pricing: GPT-6.3 Astra (`gpt-6.3-astra`) is priced at OpenAI's list rates, the same as GPT-6.2 Astra. Before, its usage showed as unpriced.

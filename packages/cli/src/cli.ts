@@ -19,6 +19,7 @@ import { ClaudePromptChainSource } from "./sources/claude-prefix.js";
 import type { ComparisonPoster } from "./sync.js";
 import { TOOLS, type Output, type ToolId } from "./types.js";
 import { cmd, INSTALLED_COMMAND } from "./command.js";
+import { nodeLocalDeps, runLocal, type LocalDeps } from "./local/command.js";
 
 export interface CliDeps extends AppDeps {
   poster: ComparisonPoster;
@@ -31,6 +32,8 @@ export interface CliDeps extends AppDeps {
   interactive: boolean;
   /** The interactive TUI; absent in tests and non-terminal runs. */
   tui?: (app: App, login: () => Promise<number>) => Promise<number>;
+  /** `aispendbook local`: HTTP, system, store and timers; Node.js implementations when absent. */
+  local?: LocalDeps;
 }
 
 export function packageVersion(): string {
@@ -59,6 +62,9 @@ Usage:
   aispendbook skill install|uninstall|status [--dir PATH]
   aispendbook marker add NAME [--at YYYY-MM-DD|ISO time] | marker list | marker remove NAME
   aispendbook mcp    Local MCP server on stdin/stdout (tools: my_local_ai_usage, sync_local_ai_usage)
+  aispendbook local [status|proxy|report|sync|check|fields|forward]   Local model servers (Ollama, llama.cpp,
+                     vLLM, SGLang, LM Studio): what runs, how busy, tokens served; forward sends an engine's
+                     /metrics to its workspace connection. aispendbook local --help for details.
   aispendbook --help | --version
 
 Local logs read (real token counts recorded by each tool): Claude Code (~/.claude/projects, or
@@ -443,7 +449,7 @@ export function help(): string {
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const [command, ...rest] = argv;
   try {
-    if (rest.includes("--help") && command !== undefined && !["skill", "marker"].includes(command)) {
+    if (rest.includes("--help") && command !== undefined && !["skill", "marker", "local"].includes(command)) {
       deps.output.out(help());
       return 0;
     }
@@ -483,6 +489,8 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         return await marker(rest, deps);
       case "mcp":
         return await mcp(deps);
+      case "local":
+        return await runLocal(rest, deps, deps.local ?? nodeLocalDeps());
       default:
         throw new UsageError(`Unknown command "${command}". Run aispendbook --help.`);
     }

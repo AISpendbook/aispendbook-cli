@@ -4,7 +4,9 @@
 API-equivalent cost. It imports official usage exports for tools that keep no counts locally, says
 under every report which tools it found and what it counted, compares your sessions before and after
 a change (such as installing the AI Spendbook savings skill), audits prompt caching, syncs the counts
-to your AI Spendbook workspace after you sign in, and runs as a local MCP server.
+to your AI Spendbook workspace after you sign in, and runs as a local MCP server. For models you run
+yourself (Ollama, llama.cpp, vLLM, SGLang, LM Studio), `aispendbook local` shows what runs, measures
+how busy the machine is and what it served, and syncs per-minute counts to a workspace deployment.
 
 Node.js 18.3 or later. No runtime dependencies. opencode and goose databases need Node.js 22.13 or
 later (`node:sqlite`); compressed Codex sessions need 22.15 or later.
@@ -14,6 +16,7 @@ npx -y @aispendbook/cli            # interactive view in a terminal
 npx -y @aispendbook/cli report     # the plain table
 npx -y @aispendbook/cli doctor     # only the coverage: which tools were found and what was counted
 npx -y @aispendbook/cli login      # sign in, then: npx -y @aispendbook/cli sync
+npx -y @aispendbook/cli local      # local model servers on this machine (Ollama, llama.cpp, vLLM, ...)
 ```
 
 The command examples below say `aispendbook`. That command exists once you install it with
@@ -242,6 +245,177 @@ Nothing but protocol messages is written to stdout. Remote MCP connectors in Cla
 in the cloud and cannot read the logs on your computer; for those, run `aispendbook sync` and use the
 AI Spendbook workspace connector, which reads what was synced.
 
+## Local and self-hosted models
+
+`aispendbook local` measures the model servers on your own machine: Ollama, llama.cpp
+`llama-server`, vLLM, SGLang and (best effort) LM Studio. Everything is measured on the machine and
+stays there unless you sync it. No account is needed to measure or report.
+
+```sh
+aispendbook local                       # what runs here: runtime, loaded models and sizes, RAM, engine metrics
+aispendbook local proxy                 # measure Ollama: point your app at http://127.0.0.1:11435
+aispendbook local report                # busy share, tokens, failures and the busiest hour, last 24 hours
+aispendbook local check                 # is a model server open to your network?
+aispendbook local sync --deployment ID --dry-run   # the exact JSON a sync would send
+aispendbook local forward --engine vllm --connection ID --key afk_...   # send vLLM /metrics to its connection
+```
+
+### local (status)
+
+Looks on 127.0.0.1 at each project's documented default port, and at every `--url`:
+
+| Runtime | Port probed | What is read |
+| --- | --- | --- |
+| Ollama | 11434 | `/api/version`, `/api/ps` (loaded models, size, size on GPU, unload time), `/api/tags` (local models, parameter size, quantization). Ollama has no metrics endpoint; token counts come from the proxy. |
+| llama.cpp `llama-server` | 9931 (its `--port` default) and 8080 (the port its Docker examples set) | `/metrics` when started with `--metrics` (`llamacpp:` prompt and generated tokens and seconds, requests processing and deferred), `/v1/models` (model size), `/props` (parallel slots). |
+| vLLM | 8000 | `/metrics` (`vllm:` requests running and waiting, KV cache usage, prompt and generated tokens), `/v1/models`. |
+| SGLang | 30000 | `/metrics` when started with `--enable-metrics` (`sglang:` running and queued requests, token usage, tokens), `/v1/models`. |
+| LM Studio | 1234 (the port its API examples use) | `/v1/models` and `/api/v0/models` (loaded or not). Model sizes are not exposed. |
+
+Ports no project documents are not guessed: pass `--url http://127.0.0.1:PORT`. A server that answers
+none of the endpoints above is named after the runtime whose default port it uses, and the output says
+so. Engine counters are totals since the server started; `--interval 30` reads them twice, 30 seconds
+apart, and shows what was served per second (a measurement of the load, not of what the machine can
+serve). Total RAM is read from the operating system. On a Mac, the GPU memory limit is neither read nor
+changed. Only GET requests are sent, to this machine only.
+
+### local proxy
+
+```sh
+aispendbook local proxy --target http://127.0.0.1:11434 --listen 127.0.0.1:11435 \
+  [--class internal] [--tenant team-a] [--priority 1] [--deployment ID] [--sync-every 5m]
+```
+
+A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point your app at the
+`--listen` address instead of the server.
+
+- **Pass-through.** Requests and responses pass unchanged, streamed chunk by chunk (server-sent
+  events and newline-delimited JSON are forwarded as they arrive, never buffered).
+- **What it records**, per UTC minute: busy time (wall time with at least one request in flight, so
+  parallel requests are not double-counted), requests, failures (no response, cut off, or HTTP 5xx),
+  client errors (4xx), tokens in, cached and out as the server reported them, the most requests in
+  flight at once, model load time (Ollama `load_duration`, the cost of cold starts), time to the first
+  byte of streamed responses, and Ollama's time per output token. Token counts come from Ollama's
+  `prompt_eval_count`, `prompt_eval_cached_count` and `eval_count`, and from OpenAI-compatible `usage`
+  objects. Streamed OpenAI-compatible requests only carry usage when the client sets
+  `stream_options: {"include_usage": true}`; without it the request is counted with "no token counts".
+- **Tags.** Per request, the `X-Spendbook-Class`, `X-Spendbook-Tenant` and `X-Spendbook-Priority`
+  headers, else `--class`, `--tenant` and `--priority`. Every `X-Spendbook-*` header is removed before
+  the request is forwarded. To tag by port, run one proxy per port with its own `--class`. The class
+  name `unclassed` is refused: the server uses it for untagged traffic.
+- **Never stored or sent:** prompt and response text. The proxy reads only numbers out of JSON,
+  newline-delimited JSON and event-stream responses with a status below 400, in memory, after each
+  chunk has been forwarded; other responses pass through unread. A model name is kept only if it looks
+  like one (letters, digits and `. : / @ + - _`), and a model given as a file path is cut to its file
+  name. A count no response could carry is treated as unknown.
+- **Loopback only.** It listens on 127.0.0.1 and refuses a request whose `Host` is not a loopback
+  name, so a web page cannot reach your model through it. Another listen address needs `--allow-lan`,
+  which prints a warning: anyone on the network could then use the model without authentication.
+- **Fails open.** A parsing error never touches a response. If the server is down, the client gets a
+  502 with a JSON error and the proxy keeps serving. **If the proxy is stopped or crashes, point your
+  app back at the server directly** (for Ollama, `http://127.0.0.1:11434`).
+- **Uptime.** Every 30 seconds the proxy writes a heartbeat with whether the server answered a
+  read-only check (`/api/ps` for Ollama, else `/v1/models`) and which models were loaded. Minutes
+  without a heartbeat are minutes the proxy was not running; the report treats them as unknown.
+
+Measurements are kept in `~/.aispendbook/local/` (`minutes.jsonl`, `heartbeats.jsonl`), in a
+directory readable by you only with files written 0600, for 30 days. With two proxies in front of the
+same server, each measures its own traffic; their busy time is added and capped at 60 seconds a minute.
+
+### local report
+
+```sh
+aispendbook local report [--since 24h|7d|2026-12-01] [--by hour|minute] [--target URL] [--json]
+```
+
+Per server: how long the proxy ran, whether the server answered, requests, failures, tokens in and
+out, busy time and busy share (of the minutes the proxy was running), most requests at once, model
+load time, the busiest hour, a table per hour or minute, and a breakdown by class and tenant, where
+each one's busy seconds are its share of the machine's busy time (each busy second is split among the
+requests in flight), so they add up to the total. It is what was served, not what the machine can
+serve. Reads local files only.
+
+### local sync
+
+```sh
+aispendbook local sync --deployment ID [--target URL] [--since 24h] [--dry-run] [--key afk_...] [--api URL]
+```
+
+Sends per-minute capacity samples to `POST {api}/api/v1/ingest/capacity` (`{"samples": [...]}`, at
+most 2,000 per request) and the last heartbeat to `POST {api}/api/v1/ingest/capacity/heartbeat`, for
+the deployment whose id you copy from the Infrastructure page. It uses the same credential as `sync`:
+the browser sign-in or an ingestion key; nothing is sent anonymously. The server keeps one sample per
+deployment, minute and class and a resend replaces it, so syncing again never counts twice; each sync
+starts 10 minutes before the last minute it sent. Minutes the proxy ran with no requests are sent as
+idle minutes, so an idle machine is told apart from a silent one. The minute in progress waits for
+the next sync. `--dry-run` prints the exact JSON and sends nothing. `local proxy --sync-every 5m
+--deployment ID` sends while the proxy runs.
+
+`aispendbook local fields` lists every field a sync can send, with what it means; that list is the
+contract, and a test sends a request with distinctive prompt and response text through the proxy and
+checks that none of it appears in the payload and that the payload has exactly those fields. Sample
+fields: `deployment_id`, `minute`, `source`, `state`, `busy_seconds`, `requests`, `failed_requests`,
+`input_tokens`, `output_tokens`, `cached_input_tokens`, `max_concurrency`, `queue_depth_max`,
+`kv_cache_usage_max`, `ttft_p50_ms`, `ttft_p90_ms`, `tpot_p90_ms`, `model_load_seconds`, `model`,
+`service_class`, `tenant`, `priority`. Heartbeat fields: `deployment_id`, `at`, `agent_version`,
+`runtime`, `models_loaded`. With several tenants (or priorities, or models) in one minute and class,
+the sample carries none of them, since the server keeps one sample per minute and class; the local
+report keeps the per-tenant figures.
+
+### local check
+
+```sh
+aispendbook local check [--url URL ...] [--json]
+```
+
+For each model server port (the documented defaults, or `--url`), connects to 127.0.0.1 and then to
+each non-internal IPv4 address of this machine, from that address. A server bound to 127.0.0.1 says
+"loopback only"; one that accepts the second connection says "open to your network", and, after one
+read-only GET, whether it answers without authentication. Ollama listens on 127.0.0.1 by default and
+is exposed when `OLLAMA_HOST` is set to `0.0.0.0`. A firewall may still block other devices; this
+check cannot see it. Exits 1 when a server is open to the network. IPv6 is not checked.
+
+### local forward
+
+```sh
+aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID [--url http://127.0.0.1:PORT/metrics]
+                          [--every 60s] [--dry-run] [--key afk_...] [--api URL] [--allow-lan]
+```
+
+Sends a GPU inference engine's own Prometheus metrics to the workspace, without exposing the engine.
+First create the deployment on the Infrastructure page, then add a vLLM, SGLang or llama.cpp metrics
+connection for it with delivery set to push; `--connection` is that connection's id.
+
+Every `--every` (default 60s, from 10s to 120s) the forwarder reads `/metrics` on this machine (GET
+only) and posts the text unchanged, with the time it was read, to
+`POST {api}/api/v1/ingest/push/{connection}`:
+
+```json
+{"snapshots": [{"at": "2026-12-18T12:00:00.000Z", "text": "# TYPE vllm:prompt_tokens_total counter\n..."}]}
+```
+
+A read that fails (no answer, or an HTTP error) is sent as `{"at": "...", "up": false}`, so the server
+counts that minute as down. The server turns each pair of snapshots into a minute sample (tokens,
+requests, latency percentiles, running and waiting requests, KV cache use, and busy time where the
+engine reports it), so snapshots must be at most 150 seconds apart; that is why `--every` stops at 120s.
+
+- **Credential:** your sign-in (`aispendbook login`, as a workspace admin) or an ingestion key
+  (`--key afk_...` or `AISPENDBOOK_INGESTION_KEY`). Nothing is sent anonymously.
+- **Where it reads:** `--url` defaults to the engine's default port on 127.0.0.1 (vLLM 8000, SGLang
+  30000, llama-server 9931) with path `/metrics`. A URL that is not loopback is refused unless you pass
+  `--allow-lan`, which prints a warning. Turn metrics on first where they are off: SGLang
+  `--enable-metrics`, llama-server `--metrics`. vLLM serves them by default.
+- **Checks before sending:** the first read must answer with the engine's metrics (`vllm:`, `sglang:` or
+  `llamacpp:` names); a 404 or another engine's metrics stops the command with the reason.
+- **Batching and retries:** at most 30 snapshots and 4 MiB per post. Network errors, timeouts, 429 and
+  5xx are retried with backoff; snapshots wait in memory (up to 64 MiB, oldest dropped first) until the
+  API answers. The server skips a snapshot it already has, so a resend never counts twice. A batch the
+  server refuses (422) is dropped with a message; a wrong key, connection or plan (401, 402, 403, 404,
+  409) stops the forwarder with exit code 1. A text over 2,000,000 bytes is not sent.
+- **What is sent:** the metrics text and the read times, nothing else. Engine metrics hold counts,
+  timings and model names, never prompt or response text.
+- `--dry-run` reads once, prints the exact request and sends nothing (no key needed). Stop with Ctrl-C.
+
 ## Interactive view
 
 Run `aispendbook` with no arguments in a terminal for a full-screen view of the coverage, usage by
@@ -278,6 +452,11 @@ example a fast mode) are priced at the standard rate and counted in the report's
 | opencode data | | `XDG_DATA_HOME`, `OPENCODE_DB` | `~/.local/share/opencode` |
 | goose data | | `GOOSE_PATH_ROOT` | `~/.local/share/goose` (Windows `%APPDATA%\Block\goose\data`) |
 | Cline sessions | | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` | `~/.cline/data/sessions` |
+| Deployment for `local proxy` and `local sync` | `--deployment` | `AISPENDBOOK_DEPLOYMENT` | none |
+| Engine metrics connection for `local forward` | `--connection` | `AISPENDBOOK_CONNECTION` | none |
+| How often `local forward` reads `/metrics` | `--every` | | 60s |
+| Model server behind the proxy | `--target` | | `http://127.0.0.1:11434` |
+| Proxy listen address | `--listen` | | `127.0.0.1:11435` |
 
 All defaults live in `src/config.ts`.
 

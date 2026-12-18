@@ -1,7 +1,7 @@
 {
   "name": "@aispendbook/cli",
-  "version": "0.2.4",
-  "description": "Report the token usage and API-equivalent cost of Claude Code, Codex, Gemini CLI, opencode, goose and Cline from their local logs, import Cursor, GitHub Copilot, Anthropic and OpenAI usage exports, show which tools are covered, compare before and after a change, audit prompt caching, and sync the counts to your AI Spendbook workspace after signing in.",
+  "version": "0.3.0",
+  "description": "Report the token usage and API-equivalent cost of Claude Code, Codex, Gemini CLI, opencode, goose and Cline from their local logs, import Cursor, GitHub Copilot, Anthropic and OpenAI usage exports, show which tools are covered, compare before and after a change, audit prompt caching, measure local model servers (Ollama, llama.cpp, vLLM, SGLang, LM Studio) with a pass-through proxy, and sync the counts to your AI Spendbook workspace after signing in.",
   "license": "MIT",
   "author": "AI Spendbook",
   "homepage": "https://www.aispendbook.com/cli",
@@ -17,7 +17,13 @@
     "tokens",
     "cost",
     "finops",
-    "mcp"
+    "mcp",
+    "ollama",
+    "llama.cpp",
+    "vllm",
+    "sglang",
+    "lm-studio",
+    "local-llm"
   ],
   "type": "module",
   "bin": {

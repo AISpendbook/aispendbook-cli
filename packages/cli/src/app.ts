@@ -39,6 +39,24 @@ export interface AppDeps {
 
 export class UsageError extends Error {}
 
+/** Hosts an unencrypted http:// API address may name: this machine only, so a key never crosses a
+ * network in clear text. */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+/** Refuses an API address that would send a key or token unencrypted: https:// anywhere, http:// only to
+ * this machine. */
+export function checkApiBase(apiBase: string): void {
+  let url: URL;
+  try {
+    url = new URL(apiBase);
+  } catch {
+    throw new UsageError(`--api ${apiBase} is not a URL.`);
+  }
+  if (url.protocol === "https:") return;
+  if (url.protocol === "http:" && (LOOPBACK_HOSTS.has(url.hostname) || url.hostname.endsWith(".localhost"))) return;
+  throw new UsageError(`--api ${apiBase} must use https:// (http:// is accepted only for this machine), so your key or sign-in is never sent unencrypted.`);
+}
+
 export interface ReportWithCoverage extends Report {
   coverage: Coverage;
 }
@@ -98,6 +116,7 @@ export class App {
 
   constructor(readonly deps: AppDeps, flags: { api?: string; key?: string } = {}) {
     this.config = loadConfig(deps.env, deps.home, flags);
+    checkApiBase(this.config.apiBase);
     this.imports = new FileImportStore(deps.fs, join(this.config.stateDir, DEFAULTS.importsDirName));
     this.auth = new AuthService({
       server: deps.authServer, receiver: deps.receiver, opener: deps.opener,

@@ -1,0 +1,281 @@
+/**
+ * `aispendbook local sync`: sends what the proxy measured to a workspace deployment, as per-minute
+ * capacity samples and a heartbeat, in the wire format of ./contract.ts. Uses the same credential as
+ * `aispendbook sync`: the browser sign-in, or an ingestion key (--key or AISPENDBOOK_INGESTION_KEY).
+ *
+ * The server keeps one sample per deployment, minute and service class, and a resend replaces it, so a
+ * sync can always be run again; each run resends LOCAL.syncOverlapMinutes before the last minute sent.
+ * Minutes the proxy was running but nothing was requested are sent as idle samples (state from the
+ * proxy's check of the server), so the server can tell an idle machine from a silent one.
+ */
+import { DEFAULTS, LOCAL } from "../config.js";
+import type { ComparisonPoster, PostResult } from "../sync.js";
+import { classRows, heartbeatMinutes, mergeClassMinutes, type MergedClassMinute } from "./aggregate.js";
+import { MINUTE_MS, type MinuteRow } from "./busy.js";
+import { CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, safeModelName, SAMPLE_LIMITS as L, type CapacitySample, type Heartbeat, type SampleState } from "./contract.js";
+import { retentionStart, type LocalHeartbeat, type LocalStore } from "./store.js";
+
+const RANK: Record<SampleState, number> = { up: 0, degraded: 1, down: 2 };
+
+/** "2026-12-18T14:05:00.000Z" -> "2026-12-18T14:05:00Z" */
+const wireTime = (iso: string) => iso.replace(/\.\d{3}Z$/, "Z");
+
+function only<T>(values: T[]): T | null {
+  return values.length === 1 ? values[0]! : null;
+}
+
+function stateOf(c: MergedClassMinute | null, beat: { up: number; down: number } | undefined): SampleState {
+  let s: SampleState = "up";
+  if (c && c.requests > 0) {
+    if (c.no_response === c.requests) s = "down";
+    else if (c.failed_requests > 0) s = "degraded";
+  }
+  if (beat) {
+    const b: SampleState = beat.down === 0 ? "up" : beat.up === 0 ? "down" : "degraded";
+    if (RANK[b] > RANK[s]) s = b;
+  }
+  // The server answered requests in this minute, so it was not down for all of it.
+  if (s === "down" && c && c.requests - c.failed_requests > 0) s = "degraded";
+  return s;
+}
+
+/** Copies exactly the contract's fields, in the contract's order. */
+function pick<T extends object>(v: T, fields: readonly string[]): T {
+  const out: Record<string, unknown> = {};
+  for (const f of fields) out[f] = (v as Record<string, unknown>)[f] ?? null;
+  return out as T;
+}
+
+/** A whole number within the server's range. */
+const cap = (v: number, max: number) => Math.min(max, Math.max(0, Math.round(v)));
+const capOrNull = (v: number | null, max: number) => (v === null ? null : cap(v, max));
+
+export function toSample(deployment: string, c: MergedClassMinute, beat: { up: number; down: number } | undefined): CapacitySample {
+  const tenantKeys = Object.keys(c.tenants);
+  return pick<CapacitySample>({
+    deployment_id: deployment,
+    minute: wireTime(c.minute),
+    source: c.source,
+    state: stateOf(c, beat),
+    busy_seconds: Math.min(60, Math.round(c.busy_ms) / 1000),
+    requests: cap(c.requests, L.count),
+    failed_requests: cap(c.failed_requests, L.count),
+    input_tokens: cap(c.input_tokens, L.tokens),
+    output_tokens: cap(c.output_tokens, L.tokens),
+    cached_input_tokens: cap(c.cached_input_tokens, L.tokens),
+    max_concurrency: cap(c.max_concurrency, L.maxConcurrency),
+    queue_depth_max: null,
+    kv_cache_usage_max: null,
+    ttft_p50_ms: capOrNull(c.ttft_p50_ms, L.latencyMs),
+    ttft_p90_ms: capOrNull(c.ttft_p90_ms, L.latencyMs),
+    tpot_p90_ms: capOrNull(c.tpot_p90_ms, L.latencyMs),
+    model_load_seconds: Math.min(L.modelLoadSeconds, Math.round(c.model_load_ms) / 1000),
+    model: only(c.models)?.slice(0, L.labelChars) ?? null,
+    service_class: c.service_class,
+    tenant: tenantKeys.length === 1 && tenantKeys[0] !== "" ? tenantKeys[0]! : null,
+    priority: only(c.priorities),
+  }, CAPACITY_SAMPLE_FIELDS);
+}
+
+function idleSample(deployment: string, minute: string, source: CapacitySample["source"], beat: { up: number; down: number }): CapacitySample {
+  return pick<CapacitySample>({
+    deployment_id: deployment, minute: wireTime(minute), source, state: stateOf(null, beat), busy_seconds: 0, requests: 0,
+    failed_requests: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, max_concurrency: 0, queue_depth_max: null,
+    kv_cache_usage_max: null, ttft_p50_ms: null, ttft_p90_ms: null, tpot_p90_ms: null, model_load_seconds: 0, model: null,
+    service_class: null, tenant: null, priority: null,
+  }, CAPACITY_SAMPLE_FIELDS);
+}
+
+export interface Selection {
+  rows: MinuteRow[];
+  beats: LocalHeartbeat[];
+  targets: string[];
+}
+
+/**
+ * Rows and heartbeats for one deployment: those the proxy tagged with it (--deployment), plus untagged
+ * ones from the same server. "The same server" is --target when given, else the servers of the tagged
+ * data, else the only server with untagged data. Untagged data from another server is never mixed in.
+ */
+export function selectForDeployment(rows: MinuteRow[], beats: LocalHeartbeat[], deployment: string, target?: string): Selection {
+  const all = [...rows, ...beats];
+  const tagged = new Set(all.filter((r) => r.deployment === deployment).map((r) => r.target));
+  const untaggedTargets = [...new Set(all.filter((r) => !r.deployment).map((r) => r.target))].sort();
+  let servers: Set<string>;
+  if (target) servers = new Set([target]);
+  else if (tagged.size) servers = tagged;
+  else if (untaggedTargets.length <= 1) servers = new Set(untaggedTargets);
+  else throw new Error(`Data from several servers has no deployment (${untaggedTargets.join(", ")}). Pass --target with the one that is ${deployment}.`);
+  const keep = (r: { deployment: string | null; target: string }) => r.deployment === deployment || (!r.deployment && servers.has(r.target));
+  const sr = rows.filter(keep);
+  const sb = beats.filter(keep);
+  return { rows: sr, beats: sb, targets: [...new Set([...sr, ...sb].map((r) => r.target))].sort() };
+}
+
+/**
+ * Samples for every closed minute at or after `sinceMs`: one per minute and class with requests or busy
+ * time, and one idle sample per other minute the proxy was running. Minutes not yet written to disk by
+ * the proxy (the current one and LOCAL.flushIntervalMs after it) are left for the next sync.
+ */
+export function buildSamples(sel: Selection, deployment: string, sinceMs: number, nowMs: number): CapacitySample[] {
+  const cutoff = Math.floor((nowMs - 2 * LOCAL.flushIntervalMs) / MINUTE_MS) * MINUTE_MS;
+  const inWindow = (iso: string) => {
+    const t = Date.parse(iso);
+    return t >= sinceMs && t < cutoff;
+  };
+  const merged = mergeClassMinutes(classRows(sel.rows)).filter((c) => inWindow(c.minute));
+  const hb = heartbeatMinutes(sel.beats);
+  const withRows = new Set(merged.map((c) => c.minute));
+  const samples = merged.map((c) => toSample(deployment, c, hb.get(c.minute)));
+  const sourceOf = (minute: string) => sel.beats.find((b) => b.at.startsWith(minute.slice(0, 16)))?.source ?? "local_agent";
+  for (const [minute, beat] of hb) {
+    if (withRows.has(minute) || !inWindow(minute)) continue;
+    samples.push(idleSample(deployment, minute, sourceOf(minute), beat));
+  }
+  return samples.sort((a, z) => a.minute.localeCompare(z.minute) || (a.service_class ?? "").localeCompare(z.service_class ?? ""));
+}
+
+/** The latest heartbeat of the selection, as sent. */
+export function buildHeartbeat(sel: Selection, deployment: string, version: string): Heartbeat | null {
+  const last = [...sel.beats].sort((a, z) => a.at.localeCompare(z.at)).at(-1);
+  if (!last) return null;
+  return pick<Heartbeat>({
+    deployment_id: deployment, at: wireTime(new Date(last.at).toISOString()), agent_version: version.slice(0, 64),
+    runtime: last.runtime?.slice(0, 64) ?? null,
+    models_loaded: last.models_loaded.map(safeModelName).filter((m): m is string => m !== null).slice(0, 50),
+  }, HEARTBEAT_FIELDS);
+}
+
+export interface PlannedRequest {
+  method: "POST";
+  url: string;
+  body: unknown;
+}
+
+export interface LocalSyncOutcome {
+  deployment: string;
+  endpoint: string;
+  heartbeatEndpoint: string;
+  dryRun: boolean;
+  targets: string[];
+  samples: number;
+  firstMinute: string | null;
+  lastMinute: string | null;
+  requests: PlannedRequest[];
+  written: number | null;
+  heartbeat: Heartbeat | null;
+  heartbeatSent: boolean;
+  error: string | null;
+}
+
+export interface LocalSyncOptions {
+  deployment: string;
+  target?: string;
+  sinceMs?: number;
+  dryRun: boolean;
+  apiBase: string;
+  token: string | null;
+  version: string;
+  nowMs: number;
+  store: LocalStore;
+  poster: ComparisonPoster;
+  sleep: (ms: number) => Promise<void>;
+}
+
+const stateKey = (api: string, deployment: string) => `${api}|${deployment}`;
+
+/** What a retried POST needs: the poster, where to send, the credential and how to wait. */
+export type PostTarget = Pick<LocalSyncOptions, "poster" | "apiBase" | "token" | "sleep">;
+
+/** One POST, given up after LOCAL.syncPostTimeoutMs (counted as a network error, so it is retried). */
+async function postOnce(o: PostTarget, path: string, body: unknown): Promise<PostResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<PostResult>((resolve) => {
+    timer = setTimeout(() => resolve({ status: 0, error: `no answer from ${o.apiBase} within ${LOCAL.syncPostTimeoutMs / 1000} s`, body: null }), LOCAL.syncPostTimeoutMs);
+  });
+  try {
+    return await Promise.race([o.poster.post(body, { apiBase: o.apiBase, path, key: o.token! }), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** POST with retries on network errors, timeouts, 429 and 5xx, as `aispendbook sync` does. */
+export async function postWithRetry(o: PostTarget, path: string, body: unknown): Promise<{ error: string | null; body: unknown; status: number }> {
+  for (let attempt = 0; ; attempt++) {
+    const r = await postOnce(o, path, body);
+    if (!r.error) return { error: null, body: r.body, status: r.status };
+    const retryable = r.status === 0 || r.status === 429 || r.status >= 500;
+    if (!retryable || attempt >= DEFAULTS.maxRetries) return { error: r.error, body: r.body, status: r.status };
+    await o.sleep(Math.min(1000 * 2 ** (attempt + 1), DEFAULTS.maxRetryWaitMs));
+  }
+}
+
+export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcome> {
+  const state = await o.store.loadSyncState();
+  const key = stateKey(o.apiBase, o.deployment);
+  const last = state.lastMinute[key];
+  const floor = retentionStart(o.nowMs);
+  const sinceMs = Math.max(floor, o.sinceMs ?? (last && !Number.isNaN(Date.parse(last)) ? Date.parse(last) - LOCAL.syncOverlapMinutes * MINUTE_MS : floor));
+  const sel = selectForDeployment(await o.store.readRows(sinceMs), await o.store.readHeartbeats(sinceMs), o.deployment, o.target);
+  const samples = buildSamples(sel, o.deployment, sinceMs, o.nowMs);
+  const heartbeat = buildHeartbeat(sel, o.deployment, o.version);
+  const endpoint = `${o.apiBase}${LOCAL.capacityPath}`;
+  const heartbeatEndpoint = `${o.apiBase}${LOCAL.heartbeatPath}`;
+  const requests: PlannedRequest[] = [];
+  for (let i = 0; i < samples.length; i += LOCAL.maxSamplesPerRequest) {
+    requests.push({ method: "POST", url: endpoint, body: { samples: samples.slice(i, i + LOCAL.maxSamplesPerRequest) } });
+  }
+  if (heartbeat) requests.push({ method: "POST", url: heartbeatEndpoint, body: heartbeat });
+  const outcome: LocalSyncOutcome = {
+    deployment: o.deployment, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
+    firstMinute: samples[0]?.minute ?? null, lastMinute: samples.at(-1)?.minute ?? null, requests, written: null, heartbeat,
+    heartbeatSent: false, error: null,
+  };
+  if (o.dryRun) return outcome;
+  if (!o.token) throw new Error("no credential");
+  let written = 0;
+  for (const r of requests.filter((x) => x.url === endpoint)) {
+    const res = await postWithRetry(o, LOCAL.capacityPath, r.body);
+    if (res.error) {
+      outcome.error = res.error;
+      outcome.written = written;
+      return outcome;
+    }
+    const w = (res.body as { written?: unknown } | null)?.written;
+    written += typeof w === "number" ? w : 0;
+  }
+  outcome.written = written;
+  if (heartbeat) {
+    const res = await postWithRetry(o, LOCAL.heartbeatPath, heartbeat);
+    if (res.error) {
+      outcome.error = `heartbeat: ${res.error}`;
+      return outcome;
+    }
+    outcome.heartbeatSent = true;
+  }
+  if (outcome.lastMinute) {
+    state.lastMinute[key] = outcome.lastMinute;
+    await o.store.saveSyncState(state);
+  }
+  return outcome;
+}
+
+export function formatLocalSync(o: LocalSyncOutcome): string {
+  const out: string[] = [];
+  const range = o.firstMinute ? ` (minutes ${o.firstMinute} to ${o.lastMinute})` : "";
+  if (o.dryRun) {
+    out.push(`Would send ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} in ${o.requests.filter((r) => r.url === o.endpoint).length} request(s)${o.heartbeat ? ", then a heartbeat" : ""}. Exact payloads:`);
+    for (const r of o.requests) out.push("", `${r.method} ${r.url}`, JSON.stringify(r.body, null, 2));
+    out.push("", "Nothing was sent (--dry-run).");
+    return out.join("\n");
+  }
+  out.push(`Sent ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} to ${o.endpoint}.`);
+  if (o.written !== null) out.push(`Written: ${o.written}.`);
+  if (o.heartbeat) out.push(o.heartbeatSent ? `Heartbeat sent (last seen ${o.heartbeat.at}${o.heartbeat.runtime ? `, ${o.heartbeat.runtime}` : ""}, ${o.heartbeat.models_loaded.length} model(s) loaded).` : "Heartbeat not sent.");
+  else out.push("No heartbeat recorded yet: run the proxy (aispendbook local proxy) on this machine.");
+  if (o.error) out.push(`Upload stopped: ${o.error}`);
+  if (!o.samples && !o.error) out.push("No new minutes to send.");
+  out.push("Only counts and timings are sent; the full field list: aispendbook local fields");
+  return out.join("\n");
+}
