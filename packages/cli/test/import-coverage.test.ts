@@ -6,13 +6,14 @@ import { describe, expect, it } from "vitest";
 
 import { App } from "../src/app.js";
 import { AuthService, FileAuthStore } from "../src/auth.js";
-import { HELP, runCli } from "../src/cli.js";
+import { formatIdentity, HELP, runCli } from "../src/cli.js";
 import type { Coverage } from "../src/coverage.js";
 import { anthropicUsageJson, cursorCsv, detectFormat, githubAiUsageCsv, openaiUsageJson, parseCsv } from "../src/imports.js";
 import { McpServer, SYNC_TOOL_NAME } from "../src/mcp.js";
 import { NodeFileSystem } from "../src/node-impl.js";
 import type { ReportWithCoverage } from "../src/app.js";
 import { renderTui } from "../src/tui.js";
+import { HttpWorkspaceApi } from "../src/workspace.js";
 import { FakeAuthServer, FakeBrowser, FakeWorkspace, FIXTURES, fixedClock, fixtureEnv, makeDeps, prices, RecordingUploader } from "./helpers.js";
 
 const read = (name: string) => new NodeFileSystem().readText(`${FIXTURES}imports/${name}`);
@@ -133,6 +134,18 @@ describe("coverage", () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("whoami for an ingestion key", () => {
+  it("shows the key's real scopes, bindings, expiry and the workspace's backdating window", async () => {
+    const body = { org_id: "org_1", org_name: "Acme", email: null, role: null, scopes: ["capacity.write"], credential: "ingestion_key",
+      deployment_ids: ["dep_1"], connection_ids: null, expires_at: "2027-01-01T00:00:00Z", capacity_backdate_days: 2 };
+    const api = new HttpWorkspaceApi(async () => ({ status: 200, headers: {}, text: async () => JSON.stringify(body) }) as never);
+    const id = await api.whoami("https://api.example.test", "afk_x");
+    expect(id).toMatchObject({ scopes: ["capacity.write"], deploymentIds: ["dep_1"], connectionIds: null, expiresAt: "2027-01-01T00:00:00Z", capacityBackdateDays: 2 });
+    expect(formatIdentity(id, "https://api.example.test")).toBe(
+      "Acme at https://api.example.test, using an ingestion key. Scopes: capacity.write. Limited to deployments: dep_1. Expires 2027-01-01T00:00:00Z. Capacity samples may be dated up to 2 days back.");
   });
 });
 

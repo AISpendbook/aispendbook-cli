@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli.js";
+import { LOCAL } from "../src/config.js";
 import { machineId } from "../src/local/machine.js";
 import { MinuteRecorder, type RequestTags } from "../src/local/busy.js";
 import { buildSamples, selectForDeployment, toSample } from "../src/local/sync.js";
@@ -124,6 +125,23 @@ describe("local sync", () => {
   });
 });
 
+describe("local sync and the workspace's backdating window", () => {
+  it("leaves out minutes older than the workspace accepts when it says so, and sends the rest", async () => {
+    const local = await seeded();
+    // The workspace accepts only samples from 11:01 on (its window is shorter than this CLI's default).
+    const refused: PostResult = { status: 422, error: "HTTP 422: older than 1 days", body: { error: { code: "validation_failed", message: "older", details: { oldest_accepted: "2026-12-18T10:51:00+00:00", max_age_days: 1 } } } };
+    const results: PostResult[] = [refused, { status: 200, error: null, body: { written: 2 } }, { status: 200, error: null, body: { ok: true } }];
+    const bodies: unknown[] = [];
+    const poster = { post: async (b: unknown) => (bodies.push(b), results.shift()!) };
+    const { deps, out } = makeDeps({ local, poster });
+    expect(await runCli(["local", "sync", "--deployment", "dep_1", "--key", "afk_test"], deps)).toBe(0);
+    const resent = (bodies[1] as { samples: { minute: string }[] }).samples.map((x) => x.minute);
+    // oldest accepted plus the clock margin: 11:01 onwards.
+    expect(resent).toEqual(["2026-12-18T11:01:00Z", "2026-12-18T11:02:00Z", "2026-12-18T11:03:00Z"]);
+    expect(out.join("\n")).toContain("older than the workspace accepts (1 days)");
+  });
+});
+
 describe("samples", () => {
   it("values are clamped to the server's ranges", () => {
     const s = toSample("d", {
@@ -163,14 +181,36 @@ describe("samples", () => {
     expect(s[0]).toMatchObject({ state: "down", failed_requests: 1, source: "local_agent" });
   });
 
-  it("several tenants in one class-minute send no tenant (the server keys by class)", async () => {
+  it("several tenants in one class-minute send no single tenant, and every tenant in the tenants list", async () => {
     const r = new MinuteRecorder({ target: TARGET, deployment: "dep_1", source: "local_agent" });
     r.start(1, tags("api", "a"), at("11:00:01"));
     r.start(2, tags("api", "b"), at("11:00:01"));
-    r.end(1, okCounts(1, 1), at("11:00:02"));
+    r.start(3, tags("api"), at("11:00:01"));
+    r.end(1, okCounts(1, 3), at("11:00:02"));
     r.end(2, okCounts(1, 1), at("11:00:02"));
+    r.end(3, okCounts(1, 9), at("11:00:02"));
     const s = buildSamples({ rows: r.drain(at("11:02:00")), beats: [], targets: [TARGET] }, "dep_1", 0, NOW);
-    expect(s[0]).toMatchObject({ tenant: null, requests: 2, service_class: "api" });
+    expect(s[0]).toMatchObject({ tenant: null, requests: 3, service_class: "api" });
+    // Untagged requests are not a tenant; the tenants carry the tag values only, never request content.
+    expect(s[0]!.tenants).toEqual([
+      // One busy second shared by the three requests in flight.
+      { tenant: "a", service_class: "api", requests: 1, input_tokens: 1, output_tokens: 3, busy_seconds: 0.333 },
+      { tenant: "b", service_class: "api", requests: 1, input_tokens: 1, output_tokens: 1, busy_seconds: 0.333 },
+    ]);
+  });
+
+  it("tenants beyond the limit are folded into one entry named other", () => {
+    const tenants: Record<string, { requests: number; failed_requests: number; input_tokens: number; output_tokens: number; busy_ms: number }> = {};
+    for (let i = 0; i < LOCAL.maxTenantsPerSample + 3; i++) tenants[`t${String(i).padStart(2, "0")}`] = { requests: 1, failed_requests: 0, input_tokens: 0, output_tokens: 100 - i, busy_ms: 1000 };
+    const s = toSample("d", {
+      minute: "2026-12-18T11:00:00.000Z", source: "local_agent", service_class: "paid", requests: 1, failed_requests: 0, no_response: 0, client_errors: 0,
+      without_counts: 0, input_tokens: 0, output_tokens: 1, cached_input_tokens: 0, busy_ms: 1000, max_concurrency: 1, model_load_ms: 0,
+      ttft_p50_ms: null, ttft_p90_ms: null, tpot_p90_ms: null, models: [], priorities: [], tenants,
+    }, undefined);
+    expect(s.tenants).toHaveLength(LOCAL.maxTenantsPerSample);
+    const other = s.tenants.at(-1)!;
+    expect(other).toMatchObject({ tenant: "other", service_class: "paid", requests: 4, busy_seconds: 4 });
+    expect(s.tenants[0]!.tenant).toBe("t00");
   });
 
   it("untagged data from several servers needs --target", () => {

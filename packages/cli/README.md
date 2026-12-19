@@ -101,7 +101,9 @@ receives the code on `http://127.0.0.1:<random port>/callback`, as RFC 8252 desc
 macOS login keychain through `security`, or `secret-tool` on Linux when it is installed), else in
 `auth.json` in the state directory with file mode 0600, and `login` says which. A token file from an
 older version moves into the keychain on first use. Tokens are refreshed when they expire. `whoami`
-shows the workspace, account and role. `logout` revokes the sign-in and removes the tokens. Adding
+shows the workspace, account and role, the credential's real scopes, and for an ingestion key the
+deployments or connections it is limited to and its expiry, plus how many days back the workspace
+accepts a capacity sample. `logout` revokes the sign-in and removes the tokens. Adding
 usage needs the admin or owner role.
 
 ## key
@@ -113,6 +115,9 @@ aispendbook key clear
 ```
 
 Saves an ingestion key in the OS keychain (else a 0600 file in the state directory, and it says so).
+The keychain keeps it encrypted at rest; a program running as you can still read it (on macOS,
+`security find-generic-password -w` asks no question for an item this CLI created), as it could read
+the 0600 file.
 The key is read from stdin or `AISPENDBOOK_INGESTION_KEY`, never from the command line. `sync`,
 `local sync`, `local proxy --sync-every` and `local forward` use it when no `--key` or
 `AISPENDBOOK_INGESTION_KEY` is given. `--key afk_...` still works everywhere but prints a warning:
@@ -342,7 +347,9 @@ A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point y
   OpenAI-compatible requests only carry usage when the client sets `stream_options: {"include_usage": true}`;
   without it the request is counted with "no token counts", and a synced minute that had such a request
   says `"not_reported": ["input_tokens", "output_tokens"]`, so the workspace reads its tokens as unknown,
-  never as zero.
+  never as zero. The workspace leaves only that machine-minute out of token totals and rates and keeps
+  the rest of the hour; an hour or day is unknown for demand only when less than 90% of its
+  machine-minutes reported tokens (a workspace setting).
 - **Tags.** `--class`, `--tenant` and `--priority` apply to every request on the proxy's port, so a
   client cannot claim another team's tenant: for chargeback per team, run one proxy port per team.
   `--trust-tag-headers` reads the `X-Spendbook-Class`, `X-Spendbook-Tenant` and `X-Spendbook-Priority`
@@ -430,11 +437,17 @@ this install and deployment, differs per deployment, and names no host, user or 
 keeps one sample per deployment, minute, class and machine, so the machines of one deployment add up
 (busy share is their mean, concurrency their sum) instead of overwriting each other, and a resend
 replaces, so syncing again never counts twice; each sync starts 10 minutes before the last minute it
-sent. Measure each machine once: do not run the proxy and the engine forwarder against the same engine
-on one deployment, or its traffic counts twice.
+sent. When the proxy and an engine forwarder both send the same deployment and minute, the workspace
+keeps the proxy's samples and leaves the engine's out of that minute (the plan says how many), so the
+same tokens never count twice. A machine that stops sending while the deployment's other machines go
+on counts as down from its last sample until the latest data less 15 minutes, for at most 24 hours
+(workspace settings).
 
-The server accepts samples and heartbeats dated at most 3 days back (`capacity_backdate_days`), so a
-leaked key cannot rewrite weeks of measured uptime: sync at least that often, or use `--to-file`. Minutes the proxy ran with no requests are sent as
+The server accepts samples and heartbeats dated at most 3 days back by default
+(`capacity_backdate_days`, a workspace setting that `whoami` shows), so a leaked key cannot rewrite
+weeks of measured uptime: sync at least that often, or use `--to-file`. When the workspace refuses a
+batch as too old, the sync resends only the minutes from the oldest one it accepts plus 10 minutes for
+the clock, and says what was left out. Minutes the proxy ran with no requests are sent as
 idle minutes, so an idle machine is told apart from a silent one. The minute in progress waits for
 the next sync. `--dry-run` prints the exact JSON and sends nothing. `local proxy --sync-every 5m
 --deployment ID` sends while the proxy runs.
@@ -445,10 +458,13 @@ checks that none of it appears in the payload and that the payload has exactly t
 fields: `deployment_id`, `minute`, `source`, `state`, `busy_seconds`, `requests`, `failed_requests`,
 `input_tokens`, `output_tokens`, `cached_input_tokens`, `max_concurrency`, `queue_depth_max`,
 `kv_cache_usage_max`, `ttft_p50_ms`, `ttft_p90_ms`, `tpot_p90_ms`, `model_load_seconds`, `model`,
-`service_class`, `tenant`, `priority`, `not_reported`, `machine`. Heartbeat fields: `deployment_id`,
-`at`, `agent_version`, `runtime`, `models_loaded`, `machine`. With several tenants (or priorities, or models) in one minute and class,
-the sample carries none of them, since the server keeps one sample per minute and class; the local
-report keeps the per-tenant figures.
+`service_class`, `tenant`, `priority`, `not_reported`, `machine`, `tenants`. Heartbeat fields:
+`deployment_id`, `at`, `agent_version`, `runtime`, `models_loaded`, `machine`. `tenants` lists, per
+tenant tag seen in the minute and class (the tag values only, never request content), `tenant`,
+`service_class`, `requests`, `input_tokens`, `output_tokens` and `busy_seconds`, largest first, up to
+20 entries; the rest are added into one entry named `other`, and untagged requests are not listed.
+`tenant` is still set when the minute and class had exactly one. With several priorities or models in
+one minute and class, the sample carries none of them.
 
 #### --to-file: no outbound connection
 

@@ -341,7 +341,14 @@ async function proxyService(sub: "install-service" | "uninstall-service", args: 
   }
   if (values["allow-lan"]) {
     const t = await lanToken(app, deps, undefined);
-    notes.push(t.created ? `LAN token (shown once; kept in ${t.where}): ${t.token}` : `The proxy uses the LAN token kept in ${t.where}.`);
+    if (t.where === ENV.lanToken) {
+      // The service does not get this shell's environment: keep the token where the service reads it.
+      const secrets = await app.secrets();
+      await secrets.set(SECRET_ACCOUNTS.lanToken, t.token);
+      notes.push(`The LAN token from ${ENV.lanToken} was saved in ${secrets.lastWhere} for the service, which does not read this shell's environment.`);
+    } else {
+      notes.push(t.created ? `LAN token (shown once; kept in ${t.where}): ${t.token}` : `The proxy uses the LAN token kept in ${t.where}.`);
+    }
   }
   const r = await installService(sd, args);
   deps.output.out([`${r.ok ? "Installed" : "Wrote, but could not start"} ${r.path}. ${r.detail}`, ...notes].join("\n"));

@@ -11,12 +11,20 @@
  *   POST {api}/api/v1/ingest/capacity/heartbeat  body Heartbeat                          -> {"ok": true}
  */
 
+import { LOCAL } from "../config.js";
+
 export const CAPACITY_SAMPLE_FIELDS = [
   "deployment_id", "minute", "source", "state", "busy_seconds", "requests", "failed_requests",
   "input_tokens", "output_tokens", "cached_input_tokens", "max_concurrency", "queue_depth_max",
   "kv_cache_usage_max", "ttft_p50_ms", "ttft_p90_ms", "tpot_p90_ms", "model_load_seconds", "model",
-  "service_class", "tenant", "priority", "not_reported", "machine",
+  "service_class", "tenant", "priority", "not_reported", "machine", "tenants",
 ] as const;
+
+/** One entry of a sample's `tenants`: what one tenant tag used in the minute and class (TenantShare on the server). */
+export const TENANT_SHARE_FIELDS = ["tenant", "service_class", "requests", "input_tokens", "output_tokens", "busy_seconds"] as const;
+
+/** The name tenants beyond LOCAL.maxTenantsPerSample are folded into (OTHER_TENANT on the server). */
+export const OTHER_TENANT = "other";
 
 export const HEARTBEAT_FIELDS = ["deployment_id", "at", "agent_version", "runtime", "models_loaded", "machine"] as const;
 
@@ -83,6 +91,17 @@ export interface CapacitySample {
   not_reported: (typeof UNKNOWN_TOKENS)[number][];
   /** This machine: a hashed id, stable per install and deployment (./machine.ts). */
   machine: string | null;
+  /** Per tenant tag seen in the minute and class (tagged requests only), largest first, folded beyond the limit. */
+  tenants: TenantShare[];
+}
+
+export interface TenantShare {
+  tenant: string;
+  service_class: string | null;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  busy_seconds: number;
 }
 
 export interface Heartbeat {
@@ -118,6 +137,7 @@ export const FIELD_NOTES: Record<(typeof CAPACITY_SAMPLE_FIELDS)[number] | (type
   tenant: "the tenant tag (--tenant, or X-Spendbook-Tenant with --trust-tag-headers) when the minute and class had exactly one, else null",
   priority: "the priority tag (--priority, or X-Spendbook-Priority with --trust-tag-headers) when the minute and class had exactly one, else null",
   not_reported: "[\"input_tokens\", \"output_tokens\"] when some request of the minute and class came back without token counts (a streamed OpenAI-compatible response without stream_options.include_usage), so its token figures are unknown, not zero; else []",
+  tenants: `per tenant tag in the minute and class (the tag values only, never request content): tenant, service_class, requests, input_tokens, output_tokens and busy_seconds, largest first; beyond ${LOCAL.maxTenantsPerSample} tenants the rest are added into one entry named "${OTHER_TENANT}"; untagged requests are not listed`,
   machine: "this machine: SHA-256 of a random id kept in the state directory and the deployment id, cut to 24 hex characters; it names no host, user or address and differs per deployment",
   at: "time of the proxy's last local heartbeat",
   agent_version: "this CLI's version",

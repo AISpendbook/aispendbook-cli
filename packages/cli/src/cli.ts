@@ -22,6 +22,7 @@ import { TOOLS, type Output, type ToolId } from "./types.js";
 import { cmd, INSTALLED_COMMAND } from "./command.js";
 import { nodeLocalDeps, runLocal, type LocalDeps } from "./local/command.js";
 import { runRateCard } from "./ratecard.js";
+import type { Identity } from "./workspace.js";
 
 export interface CliDeps extends AppDeps {
   poster: ComparisonPoster;
@@ -437,9 +438,19 @@ async function whoami(args: string[], deps: CliDeps): Promise<number> {
     deps.output.out(values.json ? JSON.stringify({ signed_in: false }) : `Not signed in. Run: ${cmd("login")}`);
     return 1;
   }
-  deps.output.out(values.json ? JSON.stringify({ signed_in: true, api: app.config.apiBase, ...id }, null, 2)
-    : `${id.orgName ?? id.orgId}${id.email ? `, ${id.email}` : ""}${id.role ? ` (${id.role})` : ""} at ${app.config.apiBase}, using ${id.credential === "oauth" ? "the browser sign-in" : "an ingestion key"}. Scopes: ${id.scopes.join(" ") || "none"}.`);
+  deps.output.out(values.json ? JSON.stringify({ signed_in: true, api: app.config.apiBase, ...id }, null, 2) : formatIdentity(id, app.config.apiBase));
   return 0;
+}
+
+/** One line: who the credential acts for, its scopes, and for an ingestion key its bindings and expiry. */
+export function formatIdentity(id: Identity, apiBase: string): string {
+  const parts = [`${id.orgName ?? id.orgId}${id.email ? `, ${id.email}` : ""}${id.role ? ` (${id.role})` : ""} at ${apiBase}, using ${id.credential === "oauth" ? "the browser sign-in" : "an ingestion key"}.`,
+    `Scopes: ${id.scopes.join(" ") || "none"}.`];
+  if (id.deploymentIds?.length) parts.push(`Limited to deployments: ${id.deploymentIds.join(", ")}.`);
+  if (id.connectionIds?.length) parts.push(`Limited to connections: ${id.connectionIds.join(", ")}.`);
+  if (id.expiresAt) parts.push(`Expires ${id.expiresAt}.`);
+  if (id.capacityBackdateDays) parts.push(`Capacity samples may be dated up to ${id.capacityBackdateDays} days back.`);
+  return parts.join(" ");
 }
 
 /** The status line while a sync runs, e.g. "Sending 12 of 61 batches (20%), about 6,000 of 30,001 records". */

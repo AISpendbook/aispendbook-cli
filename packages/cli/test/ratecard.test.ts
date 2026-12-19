@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli.js";
-import { runRateCard, type RateCard, type RateCardDeps } from "../src/ratecard.js";
+import { langfuseCheck, runRateCard, type RateCard, type RateCardDeps } from "../src/ratecard.js";
 import type { HttpClient } from "../src/types.js";
 import { fixtureEnv, makeDeps } from "./helpers.js";
 
@@ -89,14 +89,14 @@ describe("rate-card push", () => {
 
   it("Langfuse: posts a same-date correction and leaves an identical definition alone", async () => {
     const stored: Record<string, unknown>[] = [{
-      modelName: "llama-own", startDate: "2026-11-01T00:00:00.000Z",
+      modelName: "llama-own", startDate: "2026-11-01T00:00:00.000Z", createdAt: "2026-11-01T08:00:00.000Z",
       pricingTiers: [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: { input: 9e-9, output: 9e-9 } }],
     }];
     const { http, calls } = fakeHttp((c) => {
       if (c.url.endsWith("/api/v1/cli/rate-cards/rc_1")) return { status: 200, json: CARD };
       if (c.url.includes("/api/public/models") && c.method === "GET") return { status: 200, json: { data: stored, meta: { totalPages: 1 } } };
       if (c.url.endsWith("/api/public/models") && c.method === "POST") {
-        stored.push(JSON.parse(c.body!));
+        stored.push({ ...JSON.parse(c.body!), createdAt: "2026-11-02T08:00:00.000Z" });
         return { status: 200, json: { id: "lf" } };
       }
       return { status: 404, json: {} };
@@ -112,6 +112,21 @@ describe("rate-card push", () => {
     expect(await runRateCard(args, deps, io(http))).toBe(0);
     expect(out.join("\n")).toMatch(/^unchanged/m);
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("Langfuse: uses the newest same-dated definition, so a rollback is sent, and warns about later start dates", () => {
+    const tier = (input: number) => ({ modelName: "m", pricingTiers: [{ name: "Standard", isDefault: true, priority: 0, conditions: [], prices: { input, output: 2 * input } }] });
+    const v1 = { ...tier(1e-9), startDate: "2026-11-01T00:00:00Z", createdAt: "2026-11-01T00:00:00Z" };
+    const v2 = { ...tier(5e-9), startDate: "2026-11-01T00:00:00Z", createdAt: "2026-11-05T00:00:00Z" };
+    // Rolling back to v1's prices: v1 exists but v2 is newer, so Langfuse uses v2 and the card must be sent.
+    expect(langfuseCheck([v1, v2], tier(1e-9), "2026-11-01")).toMatchObject({ unchanged: false });
+    expect(langfuseCheck([v1, v2], tier(5e-9), "2026-11-01")).toMatchObject({ unchanged: true });
+    // Without timestamps, left alone only when every same-dated definition has the prices.
+    const bare = (d: Record<string, unknown>) => ({ ...d, createdAt: undefined });
+    expect(langfuseCheck([bare(v1), bare(v2)], tier(5e-9), "2026-11-01").unchanged).toBe(false);
+    // A later-dated definition wins over this card: warn.
+    const later = { ...tier(7e-9), startDate: "2026-12-01T00:00:00Z", createdAt: "2026-12-01T00:00:00Z" };
+    expect(langfuseCheck([v1, later], tier(3e-9), "2026-11-01").warnings.join(" ")).toMatch(/starting 2026-12-01 exists/);
   });
 
   it("warns when the gateway key would cross the network over plain http", async () => {

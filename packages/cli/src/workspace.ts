@@ -13,6 +13,12 @@ export interface Identity {
   role: string | null;
   scopes: string[];
   credential: "oauth" | "ingestion_key";
+  /** An ingestion key limited to these deployments or connections; null when not limited (or unknown). */
+  deploymentIds?: string[] | null;
+  connectionIds?: string[] | null;
+  expiresAt?: string | null;
+  /** How many days back the workspace accepts a capacity sample (capacity_backdate_days). */
+  capacityBackdateDays?: number | null;
 }
 
 export interface CoverageBody {
@@ -48,6 +54,8 @@ export function coverageBody(c: Coverage, lastRecordAt: Record<string, string | 
   };
 }
 
+const strings = (v: unknown): string[] | null => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : null);
+
 export class HttpWorkspaceApi implements WorkspaceApi {
   constructor(private readonly http: HttpClient) {}
 
@@ -61,6 +69,8 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       orgId: s("org_id") ?? "", orgName: s("org_name"), email: s("email"), role: s("role"),
       scopes: Array.isArray(b.scopes) ? b.scopes.filter((x): x is string => typeof x === "string") : [],
       credential: b.credential === "ingestion_key" ? "ingestion_key" : "oauth",
+      deploymentIds: strings(b.deployment_ids), connectionIds: strings(b.connection_ids), expiresAt: s("expires_at"),
+      capacityBackdateDays: typeof b.capacity_backdate_days === "number" ? b.capacity_backdate_days : null,
     };
   }
 

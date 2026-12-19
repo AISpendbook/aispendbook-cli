@@ -4,7 +4,17 @@
 
 - `local sync` and the proxy's heartbeats carry a hashed machine id, so several machines on one
   deployment add up instead of overwriting each other. A minute with a response without token counts
-  sends `not_reported: ["input_tokens", "output_tokens"]` (unknown, not zero).
+  sends `not_reported: ["input_tokens", "output_tokens"]` (unknown, not zero); the workspace leaves only
+  that machine-minute out.
+- `local sync` sends `tenants` in every sample: per tenant tag in the minute and class, its requests,
+  tokens and busy seconds (up to 20, the rest as `other`), so concurrent tenants on a shared pool keep
+  their usage. `tenant` stays for a minute and class with exactly one.
+- `local sync`: when the workspace refuses a batch as older than its backdating window, the sync resends
+  the minutes it accepts and says what was left out, instead of stopping.
+- `local proxy install-service --allow-lan` with `AISPENDBOOK_LAN_TOKEN` set saves that token where the
+  service reads it, so clients using it are not refused.
+- `whoami` shows an ingestion key's real scopes, the deployments or connections it is limited to, its
+  expiry, and the workspace's backdating window.
 - `local sync --to-file PATH`: writes the samples and heartbeats, with a SHA-256 digest, for an admin
   import on a site with no outbound connection (format `aispendbook.capacity.v1`, in the README).
 - `local forward` sends only the metric families the server reads, with model paths in labels cut to

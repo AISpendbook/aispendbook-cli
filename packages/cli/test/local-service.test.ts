@@ -24,6 +24,20 @@ function deps(os: string) {
   return { ...made, runner };
 }
 
+describe("install-service --allow-lan", () => {
+  it("keeps a LAN token given in the environment where the service reads it, never in the service file", async () => {
+    const runner = new Runner();
+    const local = fakeLocal({ system: new FakeSystem([], "darwin"), uid: () => 501, selfCommand: () => SELF });
+    const token = "lan-token-from-env-0123456789";
+    const { deps: d, out, fs } = makeDeps({ local, runner, platform: "darwin", home: "/Users/me", env: { AISPENDBOOK_HOME: "/Users/me/.aispendbook", AISPENDBOOK_LAN_TOKEN: token } });
+    expect(await runCli(["local", "proxy", "install-service", "--listen", "0.0.0.0:11435", "--allow-lan"], d)).toBe(0);
+    const plist = fs.written.get(`/Users/me/Library/LaunchAgents/${LAUNCHD_LABEL}.plist`)!;
+    expect(plist).not.toContain(token);
+    expect(out.join("\n")).toMatch(/AISPENDBOOK_LAN_TOKEN.*saved .* for the service/);
+    expect([...fs.written.values()].some((t) => t.includes(token))).toBe(true); // in the 0600 secrets file (no keychain here)
+  });
+});
+
 describe("install-service", () => {
   it("macOS: writes a KeepAlive launchd agent with the proxy flags and bootstraps it", async () => {
     const { deps: d, runner, out, fs } = deps("darwin");

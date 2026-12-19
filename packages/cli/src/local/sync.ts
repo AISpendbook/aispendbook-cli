@@ -29,7 +29,7 @@ import { DEFAULTS, LOCAL } from "../config.js";
 import type { ComparisonPoster, PostResult } from "../sync.js";
 import { classRows, heartbeatMinutes, mergeClassMinutes, type MergedClassMinute } from "./aggregate.js";
 import { MINUTE_MS, type MinuteRow } from "./busy.js";
-import { CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, safeModelName, SAMPLE_LIMITS as L, UNKNOWN_TOKENS, type CapacitySample, type Heartbeat, type SampleState } from "./contract.js";
+import { CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, OTHER_TENANT, safeModelName, SAMPLE_LIMITS as L, TENANT_SHARE_FIELDS, UNKNOWN_TOKENS, type CapacitySample, type Heartbeat, type SampleState, type TenantShare } from "./contract.js";
 import { machineId } from "./machine.js";
 import { retentionStart, type LocalHeartbeat, type LocalStore } from "./store.js";
 
@@ -68,6 +68,27 @@ function pick<T extends object>(v: T, fields: readonly string[]): T {
 const cap = (v: number, max: number) => Math.min(max, Math.max(0, Math.round(v)));
 const capOrNull = (v: number | null, max: number) => (v === null ? null : cap(v, max));
 
+/**
+ * What each tenant tag used in the class-minute, largest output first; untagged requests are not a tenant. Beyond
+ * LOCAL.maxTenantsPerSample the rest are added into one entry named "other" (the server folds the same way).
+ */
+export function tenantShares(c: MergedClassMinute): TenantShare[] {
+  const share = (tenant: string, t: { requests: number; input_tokens: number; output_tokens: number; busy_ms: number }): TenantShare => pick<TenantShare>({
+    tenant: tenant.slice(0, L.labelChars), service_class: c.service_class, requests: cap(t.requests, L.count), input_tokens: cap(t.input_tokens, L.tokens),
+    output_tokens: cap(t.output_tokens, L.tokens), busy_seconds: Math.round(t.busy_ms) / 1000,
+  }, TENANT_SHARE_FIELDS);
+  const all = Object.entries(c.tenants).filter(([k]) => k !== "").map(([k, t]) => share(k, t))
+    .sort((a, z) => z.output_tokens - a.output_tokens || z.requests - a.requests || a.tenant.localeCompare(z.tenant));
+  if (all.length <= LOCAL.maxTenantsPerSample) return all;
+  const keep = all.filter((t) => t.tenant !== OTHER_TENANT).slice(0, LOCAL.maxTenantsPerSample - 1);
+  const rest = all.filter((t) => !keep.includes(t));
+  const other = share(OTHER_TENANT, {
+    requests: rest.reduce((n, t) => n + t.requests, 0), input_tokens: rest.reduce((n, t) => n + t.input_tokens, 0),
+    output_tokens: rest.reduce((n, t) => n + t.output_tokens, 0), busy_ms: rest.reduce((n, t) => n + t.busy_seconds * 1000, 0),
+  });
+  return [...keep, other];
+}
+
 export function toSample(deployment: string, c: MergedClassMinute, beat: { up: number; down: number } | undefined, machine: string | null = null): CapacitySample {
   const tenantKeys = Object.keys(c.tenants);
   return pick<CapacitySample>({
@@ -90,10 +111,11 @@ export function toSample(deployment: string, c: MergedClassMinute, beat: { up: n
     model_load_seconds: Math.min(L.modelLoadSeconds, Math.round(c.model_load_ms) / 1000),
     model: only(c.models)?.slice(0, L.labelChars) ?? null,
     service_class: c.service_class,
-    tenant: tenantKeys.length === 1 && tenantKeys[0] !== "" ? tenantKeys[0]! : null,
+    tenant: tenantKeys.length === 1 && tenantKeys[0] !== "" ? tenantKeys[0]!.slice(0, L.labelChars) : null,
     priority: only(c.priorities),
     not_reported: c.without_counts > 0 ? [...UNKNOWN_TOKENS] : [],
     machine,
+    tenants: tenantShares(c),
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
@@ -102,7 +124,7 @@ function idleSample(deployment: string, minute: string, source: CapacitySample["
     deployment_id: deployment, minute: wireTime(minute), source, state: stateOf(null, beat), busy_seconds: 0, requests: 0,
     failed_requests: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, max_concurrency: 0, queue_depth_max: null,
     kv_cache_usage_max: null, ttft_p50_ms: null, ttft_p90_ms: null, tpot_p90_ms: null, model_load_seconds: 0, model: null,
-    service_class: null, tenant: null, priority: null, not_reported: [], machine,
+    service_class: null, tenant: null, priority: null, not_reported: [], machine, tenants: [],
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
@@ -219,6 +241,8 @@ export interface LocalSyncOutcome {
   toFile: string | null;
   /** Minutes older than the workspace accepts were left out (sync more often, or use --to-file). */
   olderLeftOut: boolean;
+  /** The workspace's backdating window in days, when it named one (a refused batch says it). */
+  acceptedDays: number | null;
   sha256: string | null;
   endpoint: string;
   heartbeatEndpoint: string;
@@ -300,7 +324,7 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   }
   if (heartbeat) requests.push({ method: "POST", url: heartbeatEndpoint, body: heartbeat });
   const outcome: LocalSyncOutcome = {
-    deployment: o.deployment, toFile: null, olderLeftOut: false, sha256: null, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
+    deployment: o.deployment, toFile: null, olderLeftOut: false, acceptedDays: null, sha256: null, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
     firstMinute: samples[0]?.minute ?? null, lastMinute: samples.at(-1)?.minute ?? null, requests, written: null, heartbeat,
     heartbeatSent: false, error: null,
   };
@@ -325,7 +349,18 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   if (!o.token) throw new Error("no credential");
   let written = 0;
   for (const r of requests.filter((x) => x.url === endpoint)) {
-    const res = await postWithRetry(o, LOCAL.capacityPath, r.body);
+    let res = await postWithRetry(o, LOCAL.capacityPath, r.body);
+    const window = res.error && res.status === 422 ? acceptedWindow(res.body) : null;
+    if (window) {
+      // The workspace keeps a shorter window than this CLI's default (or this clock is behind): send only what it
+      // accepts, from its oldest accepted minute plus a margin for the clock, and say what was left out.
+      const from = window.oldestMs + LOCAL.syncClockMarginMinutes * MINUTE_MS;
+      const all = (r.body as { samples: CapacitySample[] }).samples;
+      const kept = all.filter((x) => Date.parse(x.minute) >= from);
+      outcome.olderLeftOut = outcome.olderLeftOut || kept.length < all.length;
+      outcome.acceptedDays = window.days;
+      res = kept.length ? await postWithRetry(o, LOCAL.capacityPath, { samples: kept }) : { error: null, body: { written: 0 }, status: 200 };
+    }
     if (res.error) {
       outcome.error = res.error;
       outcome.written = written;
@@ -350,6 +385,14 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   return outcome;
 }
 
+/** The oldest minute and window a 422 "older than N days" answer names (details.oldest_accepted, max_age_days). */
+export function acceptedWindow(body: unknown): { oldestMs: number; days: number | null } | null {
+  const details = (body as { error?: { details?: { oldest_accepted?: unknown; max_age_days?: unknown } } } | null)?.error?.details;
+  const oldest = typeof details?.oldest_accepted === "string" ? Date.parse(details.oldest_accepted) : Number.NaN;
+  if (Number.isNaN(oldest)) return null;
+  return { oldestMs: oldest, days: typeof details?.max_age_days === "number" ? details.max_age_days : null };
+}
+
 export function formatLocalSync(o: LocalSyncOutcome): string {
   const out: string[] = [];
   const range = o.firstMinute ? ` (minutes ${o.firstMinute} to ${o.lastMinute})` : "";
@@ -365,7 +408,7 @@ export function formatLocalSync(o: LocalSyncOutcome): string {
     return out.join("\n");
   }
   out.push(`Sent ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} to ${o.endpoint}.`);
-  if (o.olderLeftOut) out.push("Minutes older than the workspace accepts (3 days) were not sent: sync more often, or export them with --to-file for an admin import.");
+  if (o.olderLeftOut) out.push(`Minutes older than the workspace accepts (${o.acceptedDays ?? LOCAL.defaultBackdateDays} days) were not sent: sync more often, or export them with --to-file for an admin import.`);
   if (o.written !== null) out.push(`Written: ${o.written}.`);
   if (o.heartbeat) out.push(o.heartbeatSent ? `Heartbeat sent (last seen ${o.heartbeat.at}${o.heartbeat.runtime ? `, ${o.heartbeat.runtime}` : ""}, ${o.heartbeat.models_loaded.length} model(s) loaded).` : "Heartbeat not sent.");
   else out.push("No heartbeat recorded yet: run the proxy (aispendbook local proxy) on this machine.");

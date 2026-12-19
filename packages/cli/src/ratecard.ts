@@ -198,28 +198,53 @@ export async function pushLiteLLM(http: HttpClient, card: RateCard, o: PushOptio
   return { status: "sent", method: "PATCH", url, body, message: null };
 }
 
+const LANGFUSE_LATER_START = "Langfuse will not apply this definition while the one starting {date} exists: the latest start date wins. Delete or re-date that definition in Langfuse to use this card.";
+const LANGFUSE_NEWER_OTHER = "The definition Langfuse uses for this name and start date has other prices; this one is newer, so Langfuse uses it.";
+const LANGFUSE_BACKDATED = "Langfuse does not recalculate costs it already stored: generations since {date} keep the price they were costed at, and this card applies to new generations only.";
+
+function stamp(m: Record<string, unknown>): string | null {
+  const v = m.updatedAt ?? m.createdAt;
+  return v ? String(v) : null;
+}
+
+/** Same rule as the server (services/api/app/finance/rate_card.py langfuse_check): among same-dated definitions,
+ * Langfuse uses the most recently updated one (updatedAt, else createdAt); without timestamps the card is left
+ * alone only when every same-dated definition has its prices. A later-dated definition wins over this card. */
+export function langfuseCheck(named: Record<string, unknown>[], body: Record<string, unknown>, day: string): { unchanged: boolean; warnings: string[] } {
+  const startOf = (m: Record<string, unknown>) => String(m.startDate ?? "").slice(0, 10);
+  const same = named.filter((m) => startOf(m) === day);
+  const later = named.map(startOf).filter((d) => d && d > day).sort();
+  const warnings = later.length ? [LANGFUSE_LATER_START.replace("{date}", later[later.length - 1]!)] : [];
+  if (!same.length) return { unchanged: false, warnings };
+  const mine = langfusePrices(body);
+  let unchanged: boolean;
+  if (same.every((m) => stamp(m))) {
+    const current = same.reduce((a, b) => (String(stamp(b)) > String(stamp(a)) ? b : a));
+    unchanged = langfusePrices(current) === mine;
+  } else {
+    unchanged = same.every((m) => langfusePrices(m) === mine);
+  }
+  return { unchanged, warnings: unchanged ? warnings : [LANGFUSE_NEWER_OTHER, ...warnings] };
+}
+
 export async function pushLangfuse(http: HttpClient, card: RateCard, o: PushOptions, publicKey: string, secretKey: string): Promise<PushOutcome> {
   const r = row(card, o.pool, o.serviceClass);
   const body = langfuseBody(card, o, r);
   const auth = { authorization: `Basic ${Buffer.from(`${publicKey}:${secretKey}`).toString("base64")}` };
   const url = `${o.url}${LANGFUSE_MODELS}`;
-  const sameDate: Record<string, unknown>[] = [];
+  const named: Record<string, unknown>[] = [];
   for (let page = 1; page <= LANGFUSE_MAX_PAGES; page++) {
     const res = await call(http, `${url}?page=${page}&limit=${LANGFUSE_PAGE_LIMIT}`, "GET", auth);
     if (res.status !== 200) throw new UsageError(`Could not read the Langfuse models: HTTP ${res.status}`);
     const listing = (res.json ?? {}) as { data?: Record<string, unknown>[]; meta?: { totalPages?: number } };
     const items = listing.data ?? [];
-    for (const m of items) {
-      if (m.modelName === o.model && String(m.startDate ?? "").slice(0, 10) === card.effective_date) sameDate.push(m);
-    }
+    for (const m of items) if (m.modelName === o.model) named.push(m);
     if (!items.length || page >= Number(listing.meta?.totalPages ?? page)) break;
   }
-  let message: string | null = null;
-  if (sameDate.length) {
-    const ours = langfusePrices(body);
-    if (sameDate.some((m) => langfusePrices(m) === ours)) return { status: "unchanged", method: "POST", url, body, message: "A definition with this name, start date and prices exists." };
-    message = "A definition with this name and start date exists with other prices; this one is newer, so Langfuse uses it.";
-  }
+  const check = langfuseCheck(named, body, card.effective_date);
+  const notes = [...check.warnings, LANGFUSE_BACKDATED.replace("{date}", card.effective_date)];
+  if (check.unchanged) return { status: "unchanged", method: "POST", url, body, message: ["The definition Langfuse uses for this name and start date already has these prices.", ...check.warnings].join("\n") };
+  const message: string | null = notes.join("\n");
   if (card.effective_date > o.today) {
     return { status: o.dryRun ? "planned" : "not_yet_effective", method: "POST", url, body, message: `The card is effective from ${card.effective_date}; push on or after that date.` };
   }

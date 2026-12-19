@@ -10,7 +10,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli.js";
 import { MinuteRecorder } from "../src/local/busy.js";
-import { CAPACITY_BODY_FIELDS, CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS } from "../src/local/contract.js";
+import { LOCAL } from "../src/config.js";
+import { CAPACITY_BODY_FIELDS, CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, OTHER_TENANT, TENANT_SHARE_FIELDS } from "../src/local/contract.js";
 import { MemoryLocalStore } from "../src/local/store.js";
 import { runLocalSync } from "../src/local/sync.js";
 import { makeDeps, RecordingPoster } from "./helpers.js";
@@ -74,7 +75,9 @@ describe("capacity sync payload contract", () => {
     expect(busy).toMatchObject({
       deployment_id: "dep_mac_mini", source: "ollama_proxy", state: "up", requests: 1, input_tokens: 31, output_tokens: 12,
       model_load_seconds: 0.1, model: "gemma3:4b", service_class: "subscriber", tenant: TENANT, priority: 2, queue_depth_max: null, kv_cache_usage_max: null,
+      tenants: [{ tenant: TENANT, service_class: "subscriber", requests: 1, input_tokens: 31, output_tokens: 12, busy_seconds: expect.any(Number) }],
     });
+    for (const t of busy.tenants as Record<string, unknown>[]) expect(Object.keys(t)).toEqual([...TENANT_SHARE_FIELDS]);
     expect(busy.minute).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/);
     expect(heartbeat!.url).toBe("https://api.example.test/api/v1/ingest/capacity/heartbeat");
     expect(Object.keys(heartbeat!.body as object)).toEqual([...HEARTBEAT_FIELDS]);
@@ -115,5 +118,14 @@ describe("capacity sync payload contract", () => {
     for (const f of serverDefaults) expect(src).toMatch(new RegExp(`^ {4}${f}: [^\n]*= `, "m"));
     expect(fieldsOf("CapacitySampleInput").filter((f) => !serverDefaults.includes(f!))).toEqual([...CAPACITY_SAMPLE_FIELDS]);
     expect(fieldsOf("HeartbeatInput")).toEqual([...HEARTBEAT_FIELDS]);
+    expect(fieldsOf("TenantShare")).toEqual([...TENANT_SHARE_FIELDS]);
+    expect(src).toMatch(new RegExp(`^OTHER_TENANT = "${OTHER_TENANT}"`, "m"));
+  });
+
+  const settings = fileURLToPath(new URL("../../../services/api/app/core/config.py", import.meta.url));
+  it.skipIf(!existsSync(settings))("uses the server's default backdating window and tenant limit", () => {
+    const src = readFileSync(settings, "utf8");
+    expect(src).toMatch(new RegExp(`capacity_backdate_days: int = Field\\(${LOCAL.defaultBackdateDays},`));
+    expect(src).toMatch(new RegExp(`capacity_max_tenants_per_sample: int = Field\\(${LOCAL.maxTenantsPerSample},`));
   });
 });

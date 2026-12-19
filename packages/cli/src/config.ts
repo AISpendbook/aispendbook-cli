@@ -53,6 +53,10 @@ export const DEFAULTS = {
  * `aispendbook local`: local and self-hosted model servers. Every limit, interval and default of the
  * reader, the proxy, the local report and the capacity sync is named here.
  */
+/** capacity_backdate_days' default in services/api/app/core/config.py (test/local-contract.test.ts checks it). */
+const DEFAULT_BACKDATE_DAYS = 3;
+const SYNC_CLOCK_MARGIN_MINUTES = 10;
+
 export const LOCAL = {
   /** Under the state directory: per-minute rows, proxy heartbeats and the capacity sync state. */
   dirName: "local",
@@ -85,9 +89,15 @@ export const LOCAL = {
   parseMaxLineBytes: 1024 * 1024,
   /** On sync, minutes this far before the last one sent are sent again (a resend replaces, never adds). */
   syncOverlapMinutes: 10,
-  /** The workspace accepts samples and heartbeats at most capacity_backdate_days old (3 by default); a sync sends
-   * nothing older than this, less a margin for the clock, and says so (--to-file has no such limit). */
-  syncMaxAgeMs: 3 * 86_400_000 - 10 * 60_000,
+  /** The workspace accepts samples and heartbeats at most capacity_backdate_days old (3 by default, set per
+   * workspace, and returned by whoami); a sync first sends nothing older than the default less a margin for the
+   * clock. When the workspace refuses a batch as too old, its answer names the oldest minute it accepts and the
+   * sync resends only the minutes from there plus syncClockMarginMinutes, and says so (--to-file has no limit). */
+  syncMaxAgeMs: DEFAULT_BACKDATE_DAYS * 86_400_000 - SYNC_CLOCK_MARGIN_MINUTES * 60_000,
+  defaultBackdateDays: DEFAULT_BACKDATE_DAYS,
+  syncClockMarginMinutes: SYNC_CLOCK_MARGIN_MINUTES,
+  /** capacity_max_tenants_per_sample's default on the server: tenants kept per sample, the rest folded into "other". */
+  maxTenantsPerSample: 20,
   /** One capacity POST is given up (and retried) after this long. */
   syncPostTimeoutMs: 30_000,
   /** --allow-lan: a generated LAN token has this many random bytes; a given one at least this many characters. */
