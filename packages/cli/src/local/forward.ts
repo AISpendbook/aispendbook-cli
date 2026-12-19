@@ -6,7 +6,10 @@
  *
  *   POST {api}/api/v1/ingest/push/{connection_id}
  *   Authorization: Bearer <ingestion key or signed-in admin token>
- *   {"snapshots": [{"at": "<RFC 3339 time it was read>", "text": "<the /metrics text>"}, ...]}
+ *   {"snapshots": [{"at": "<RFC 3339 time it was read>", "text": "<the /metrics text>"}, ...], "machine": "<id>"}
+ *
+ * "machine" is sent only with --deployment: this machine's id for that deployment (./machine.ts), the same id the
+ * proxy on this machine sends, so the server pairs the two and counts their shared requests once.
  *
  * A read that failed (no answer, or an HTTP error) is sent as {"at": ..., "up": false}, which the server
  * counts as a down (or degraded) minute. This is the body services/api/app/integrations/engine_metrics.py
@@ -143,6 +146,8 @@ export interface ForwarderOptions {
   engine: EngineId;
   url: string;
   connectionId: string;
+  /** This machine's id for the deployment (./machine.ts), the id the proxy here sends; sent as the push's `machine`. */
+  machine?: string;
   apiBase: string;
   token: string;
   poster: ComparisonPoster;
@@ -219,7 +224,7 @@ export class Forwarder {
     const target = { poster: this.o.poster, apiBase: this.o.apiBase, token: this.o.token, sleep: this.o.sleep };
     while (this.queue.length && !this.fatal) {
       const batch = this.queue.peek();
-      const res = await postWithRetry(target, pushPath(this.o.connectionId), { snapshots: batch });
+      const res = await postWithRetry(target, pushPath(this.o.connectionId), { snapshots: batch, ...(this.o.machine ? { machine: this.o.machine } : {}) });
       this.stats.posts++;
       if (!res.error) {
         this.queue.remove(batch.length);

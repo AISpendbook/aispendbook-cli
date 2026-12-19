@@ -3,9 +3,18 @@
 ## 0.3.0
 
 - `local sync` and the proxy's heartbeats carry a hashed machine id, so several machines on one
-  deployment add up instead of overwriting each other. A minute with a response without token counts
-  sends `not_reported: ["input_tokens", "output_tokens"]` (unknown, not zero); the workspace leaves only
-  that machine-minute out.
+  deployment add up instead of overwriting each other. Each sample says how many of its requests came
+  back without token counts (`requests_without_counts`, a streamed response without usage); its token
+  counts are those of the other requests, so one such request no longer makes the whole minute unknown.
+  Only a minute and class in which no request had counts sends `not_reported: ["input_tokens",
+  "output_tokens"]` (unknown, not zero).
+- `local sync` asks `whoami` for the workspace's backdating window and sends minutes up to that age;
+  its summary says how many samples it sent and how many were written.
+- `local report --slots N`: each hour (and each busiest hour) in `--json` carries `slots` and
+  `minutes_at_slots`, the minutes with N requests in flight, for the web capacity calculator.
+- `local forward --deployment ID`: each post names this machine by the id the proxy on it sends, so the
+  workspace counts their shared requests once and keeps the engine's queue, KV cache and preemptions.
+- `local proxy`: `other` is refused as a tenant tag (tenants beyond the per-sample limit fold into it).
 - `local sync` sends `tenants` in every sample: per tenant tag in the minute and class, its requests,
   tokens and busy seconds (up to 20, the rest as `other`), so concurrent tenants on a shared pool keep
   their usage. `tenant` stays for a minute and class with exactly one.

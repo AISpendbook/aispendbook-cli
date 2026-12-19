@@ -5,6 +5,12 @@
  * Busy share is busy time (wall time with at least one request in flight) divided by the time the proxy
  * was running: the minutes in which it wrote a heartbeat or a row. Time the proxy was not running is
  * unknown, not idle, so it is left out of the share and the report says how much was observed.
+ *
+ * With --slots N (the runtime's parallel slots: OLLAMA_NUM_PARALLEL, llama-server --parallel), each period, including
+ * each busiest hour, says `slots` (N) and `minutes_at_slots`: its minutes in which the most requests in flight
+ * through the proxy reached N. The capacity calculator reads them with the planner's rule (an hour is full only
+ * when the slots were reached in a sustained share of its minutes, never one instant). Without --slots both are
+ * null.
  */
 import { LOCAL } from "../config.js";
 import { classRows, heartbeatMinutes, machineRows, mergeClassMinutes, mergeMachineMinutes, addTenant } from "./aggregate.js";
@@ -24,6 +30,10 @@ export interface PeriodRow {
   input_tokens: number;
   output_tokens: number;
   max_concurrency: number;
+  /** Minutes with the most requests in flight at `slots` or more; null without --slots. */
+  minutes_at_slots: number | null;
+  /** The parallel slots minutes_at_slots counts against (--slots); null when not given. */
+  slots: number | null;
 }
 
 export interface ClassSummary {
@@ -54,6 +64,8 @@ export interface ServerSummary {
   busy_seconds: number;
   busy_share: number | null;
   max_concurrency: number;
+  /** --slots, or null: what each period's minutes_at_slots counts against. */
+  slots: number | null;
   model_load_seconds: number;
   /** Ollama prompt processing (prompt_eval_duration) and the prompt tokens it covered; 0 when not reported. */
   prefill_seconds: number;
@@ -78,14 +90,23 @@ export const LOCAL_BASIS =
   "Busy share is of the minutes the proxy was running; minutes it was not running are unknown, not idle. " +
   "This is what was served, not what the machine can serve.";
 
-function emptyPeriod(period: string): PeriodRow {
-  return { period, minutes_observed: 0, busy_seconds: 0, busy_share: null, requests: 0, failed_requests: 0, input_tokens: 0, output_tokens: 0, max_concurrency: 0 };
+function emptyPeriod(period: string, slots: number | null): PeriodRow {
+  return { period, minutes_observed: 0, busy_seconds: 0, busy_share: null, requests: 0, failed_requests: 0, input_tokens: 0, output_tokens: 0, max_concurrency: 0, minutes_at_slots: slots === null ? null : 0, slots };
 }
 
 const share = (busyMs: number, minutes: number) => (minutes ? busyMs / (minutes * MINUTE_MS) : null);
 const secs = (ms: number) => Math.round(ms) / 1000;
 
-export function buildLocalReport(allRows: MinuteRow[], allBeats: LocalHeartbeat[], o: { sinceMs: number; nowMs: number; by: "hour" | "minute"; target?: string }): LocalReport {
+export interface LocalReportOptions {
+  sinceMs: number;
+  nowMs: number;
+  by: "hour" | "minute";
+  target?: string;
+  /** The runtime's parallel slots (--slots): each period counts its minutes with requests in flight at them. */
+  slots?: number | null;
+}
+
+export function buildLocalReport(allRows: MinuteRow[], allBeats: LocalHeartbeat[], o: LocalReportOptions): LocalReport {
   const inWindow = (iso: string) => {
     const t = Date.parse(iso);
     return t >= Math.floor(o.sinceMs / MINUTE_MS) * MINUTE_MS && t < o.nowMs;
@@ -97,7 +118,8 @@ export function buildLocalReport(allRows: MinuteRow[], allBeats: LocalHeartbeat[
   return { since: new Date(o.sinceMs).toISOString(), until: new Date(o.nowMs).toISOString(), by: o.by, servers, basis: LOCAL_BASIS };
 }
 
-function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o: { sinceMs: number; nowMs: number; by: "hour" | "minute" }): ServerSummary {
+function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o: LocalReportOptions): ServerSummary {
+  const slots = o.slots ?? null;
   const machine = mergeMachineMinutes(machineRows(rows));
   const classes = mergeClassMinutes(classRows(rows));
   const hb = heartbeatMinutes(beats);
@@ -110,14 +132,14 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
   const period = (minuteIso: string) => {
     const k = new Date(Math.floor(Date.parse(minuteIso) / step) * step).toISOString();
     let p = periods.get(k);
-    if (!p) periods.set(k, (p = emptyPeriod(k)));
+    if (!p) periods.set(k, (p = emptyPeriod(k, slots)));
     return p;
   };
   const hours = new Map<string, PeriodRow>();
   const hour = (minuteIso: string) => {
     const k = new Date(Math.floor(Date.parse(minuteIso) / HOUR_MS) * HOUR_MS).toISOString();
     let p = hours.get(k);
-    if (!p) hours.set(k, (p = emptyPeriod(k)));
+    if (!p) hours.set(k, (p = emptyPeriod(k, slots)));
     return p;
   };
   for (const m of observed) {
@@ -132,6 +154,7 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
     for (const p of [period(m), hour(m)]) {
       p.busy_seconds += v.busy_ms / 1000;
       p.max_concurrency = Math.max(p.max_concurrency, v.max_concurrency);
+      if (slots !== null && v.max_concurrency >= slots) p.minutes_at_slots = (p.minutes_at_slots ?? 0) + 1;
     }
   }
   const s: ServerSummary = {
@@ -140,7 +163,7 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
     minutes_in_window: Math.ceil((o.nowMs - o.sinceMs) / MINUTE_MS), minutes_observed: observed.size,
     minutes_server_answering: hb.size ? [...hb.values()].filter((e) => e.up > 0).length : null, minutes_server_not_answering: notAnswering,
     requests: 0, failed_requests: 0, client_errors: 0, without_counts: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0,
-    busy_seconds: secs(busyMs), busy_share: share(busyMs, observed.size), max_concurrency: maxConc, model_load_seconds: 0, prefill_seconds: 0, prefill_tokens: 0, ttft_p90_ms_max: null,
+    busy_seconds: secs(busyMs), busy_share: share(busyMs, observed.size), max_concurrency: maxConc, slots, model_load_seconds: 0, prefill_seconds: 0, prefill_tokens: 0, ttft_p90_ms_max: null,
     busiest_hours: [], periods: [], classes: [],
   };
   const byClass = new Map<string, ClassSummary & { tenantMap: Map<string, TenantStats> }>();

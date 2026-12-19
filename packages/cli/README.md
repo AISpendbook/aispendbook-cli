@@ -345,11 +345,13 @@ A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point y
   (`prompt_eval_duration`). Token counts come from Ollama's `prompt_eval_count`,
   `prompt_eval_cached_count` and `eval_count`, and from OpenAI-compatible `usage` objects. Streamed
   OpenAI-compatible requests only carry usage when the client sets `stream_options: {"include_usage": true}`;
-  without it the request is counted with "no token counts", and a synced minute that had such a request
-  says `"not_reported": ["input_tokens", "output_tokens"]`, so the workspace reads its tokens as unknown,
-  never as zero. The workspace leaves only that machine-minute out of token totals and rates and keeps
-  the rest of the hour; an hour or day is unknown for demand only when less than 90% of its
-  machine-minutes reported tokens (a workspace setting).
+  without it the request is counted with "no token counts", and a synced minute says how many of its
+  requests had none (`requests_without_counts`); its token counts are those of the other requests, so
+  one such request among twenty leaves 95% of the minute counted. Only a minute and class in which no
+  request had counts says `"not_reported": ["input_tokens", "output_tokens"]`, so the workspace reads
+  its tokens as unknown, never as zero. An hour or day is unknown for demand only when less than 90% of
+  its traffic reported tokens (a workspace setting); above that, the workspace scales its tokens up by
+  the share that reported and labels them modelled.
 - **Tags.** `--class`, `--tenant` and `--priority` apply to every request on the proxy's port, so a
   client cannot claim another team's tenant: for chargeback per team, run one proxy port per team.
   `--trust-tag-headers` reads the `X-Spendbook-Class`, `X-Spendbook-Tenant` and `X-Spendbook-Priority`
@@ -410,7 +412,7 @@ traffic; their busy time is added and capped at 60 seconds a minute.
 ### local report
 
 ```sh
-aispendbook local report [--since 24h|7d|2026-12-01] [--by hour|minute] [--target URL] [--json]
+aispendbook local report [--since 24h|7d|2026-12-01] [--by hour|minute] [--target URL] [--slots N] [--json]
 ```
 
 Per server: how long the proxy ran, whether the server answered, requests, failures, tokens in and
@@ -419,6 +421,12 @@ load time, prompt processing time and its tokens per second (Ollama), the busies
 each one's busy seconds are its share of the machine's busy time (each busy second is split among the
 requests in flight), so they add up to the total. It is what was served, not what the machine can
 serve. Reads local files only.
+
+`--slots N` is the runtime's parallel slots (`OLLAMA_NUM_PARALLEL`, llama-server `--parallel`). With it,
+every period in `--json`, including each entry of `busiest_hours`, carries `slots` (N) and
+`minutes_at_slots`: the period's minutes in which the most requests in flight through the proxy reached
+N. Without it both are `null`. The web capacity calculator reads them: an hour is full only when the
+slots were reached in a sustained share of its minutes, never in one instant.
 
 ### local sync
 
@@ -437,17 +445,23 @@ this install and deployment, differs per deployment, and names no host, user or 
 keeps one sample per deployment, minute, class and machine, so the machines of one deployment add up
 (busy share is their mean, concurrency their sum) instead of overwriting each other, and a resend
 replaces, so syncing again never counts twice; each sync starts 10 minutes before the last minute it
-sent. When the proxy and an engine forwarder both send the same deployment and minute, the workspace
-keeps the proxy's samples and leaves the engine's out of that minute (the plan says how many), so the
-same tokens never count twice. A machine that stops sending while the deployment's other machines go
-on counts as down from its last sample until the latest data less 15 minutes, for at most 24 hours
-(workspace settings).
+sent. A proxy and an engine forwarder on the same machine see the same requests: run `local forward`
+with the same `--deployment` and it names this machine by the same id, so in minutes the proxy measured
+the workspace leaves out the engine's token counts, busy time and concurrency (the plan says how many
+machine-minutes) and keeps its queue, KV cache use, preemptions and time per output token. Engines on
+other machines always count; a forwarder that names no machine is left out of any minute the proxy
+measured. A machine that stops sending while the deployment's other machines go on counts as down
+(and as a degraded incident) from its last sample until the latest data less 15 minutes, for at most 24
+hours (workspace settings). An id with fewer than 5 minutes of samples is not counted as a machine, and
+an id that stops when another starts within 15 minutes is a reinstall, not a dead machine.
 
 The server accepts samples and heartbeats dated at most 3 days back by default
 (`capacity_backdate_days`, a workspace setting that `whoami` shows), so a leaked key cannot rewrite
-weeks of measured uptime: sync at least that often, or use `--to-file`. When the workspace refuses a
-batch as too old, the sync resends only the minutes from the oldest one it accepts plus 10 minutes for
-the clock, and says what was left out. Minutes the proxy ran with no requests are sent as
+weeks of measured uptime: sync at least that often, or use `--to-file`. Sync asks `whoami` for the
+workspace's window and sends minutes up to that age (3 days when it does not say). When the workspace
+refuses a batch as too old, the sync resends only the minutes from the oldest one it accepts plus 10
+minutes for the clock, says what was left out, and reports how many samples it sent and how many were
+written. Minutes the proxy ran with no requests are sent as
 idle minutes, so an idle machine is told apart from a silent one. The minute in progress waits for
 the next sync. `--dry-run` prints the exact JSON and sends nothing. `local proxy --sync-every 5m
 --deployment ID` sends while the proxy runs.
@@ -458,11 +472,14 @@ checks that none of it appears in the payload and that the payload has exactly t
 fields: `deployment_id`, `minute`, `source`, `state`, `busy_seconds`, `requests`, `failed_requests`,
 `input_tokens`, `output_tokens`, `cached_input_tokens`, `max_concurrency`, `queue_depth_max`,
 `kv_cache_usage_max`, `ttft_p50_ms`, `ttft_p90_ms`, `tpot_p90_ms`, `model_load_seconds`, `model`,
-`service_class`, `tenant`, `priority`, `not_reported`, `machine`, `tenants`. Heartbeat fields:
+`service_class`, `tenant`, `priority`, `not_reported`, `machine`, `tenants`, `requests_without_counts`.
+Heartbeat fields:
 `deployment_id`, `at`, `agent_version`, `runtime`, `models_loaded`, `machine`. `tenants` lists, per
 tenant tag seen in the minute and class (the tag values only, never request content), `tenant`,
 `service_class`, `requests`, `input_tokens`, `output_tokens` and `busy_seconds`, largest first, up to
-20 entries; the rest are added into one entry named `other`, and untagged requests are not listed.
+20 entries; the rest are added into one entry named `other` (so `other` is refused as a tenant tag),
+and untagged requests are not listed. The workspace refuses a sample whose tenants add up to more
+requests or tokens than the sample.
 `tenant` is still set when the minute and class had exactly one. With several priorities or models in
 one minute and class, the sample carries none of them.
 
@@ -514,7 +531,7 @@ check cannot see it. Exits 1 when a server is open to the network. IPv6 is not c
 
 ```sh
 aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID [--url http://127.0.0.1:PORT/metrics]
-                          [--every 60s] [--dry-run] [--api URL] [--allow-lan]
+                          [--deployment ID] [--every 60s] [--dry-run] [--api URL] [--allow-lan]
 ```
 
 Sends a GPU inference engine's own Prometheus metrics to the workspace, without exposing the engine.
@@ -539,6 +556,10 @@ engine reports it), so snapshots must be at most 150 seconds apart; that is why 
   workspace admin. Nothing is sent anonymously.
 - **Replicas:** one forwarder and one connection per engine replica. Each connection's samples carry
   its id as the machine, so the replicas of one deployment add up.
+- **With the proxy on the same machine:** pass the proxy's deployment as `--deployment` (or
+  `AISPENDBOOK_DEPLOYMENT`). Each post then adds `"machine"`: this machine's hashed id for that
+  deployment, the id the proxy here sends. The workspace counts their shared requests once (the
+  proxy's) and keeps the engine's queue, KV cache use and preemptions, which the proxy cannot see.
 - **Where it reads:** `--url` defaults to the engine's default port on 127.0.0.1 (vLLM 8000, SGLang
   30000, llama-server 9931) with path `/metrics`. A URL that is not loopback is refused unless you pass
   `--allow-lan`, which prints a warning. Turn metrics on first where they are off: SGLang

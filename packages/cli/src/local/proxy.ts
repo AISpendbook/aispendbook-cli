@@ -36,7 +36,7 @@ import type { AddressInfo } from "node:net";
 
 import { LOCAL } from "../config.js";
 import type { RequestObserver, RequestOutcome, RequestTags } from "./busy.js";
-import { UNCLASSED } from "./contract.js";
+import { OTHER_TENANT, UNCLASSED } from "./contract.js";
 import { ResponseMeter, type MeterLimits, type ResponseCounts } from "./usage.js";
 
 /** Inference endpoints of Ollama, the OpenAI-compatible API and llama-server's native API. */
@@ -66,6 +66,12 @@ export function validClass(v: string | null | undefined): string | null {
   return s && s.toLowerCase() !== UNCLASSED ? s : null;
 }
 
+/** A tenant tag: a label, and not OTHER_TENANT, the name tenants beyond the per-sample limit are folded into. */
+export function validTenant(v: string | null | undefined): string | null {
+  const s = validLabel(v, LOCAL.maxLabelChars);
+  return s && s.toLowerCase() !== OTHER_TENANT ? s : null;
+}
+
 export function validLabel(v: string | null | undefined, max: number): string | null {
   if (v === null || v === undefined) return null;
   const s = v.trim();
@@ -83,7 +89,7 @@ export function tagsFrom(h: IncomingHttpHeaders, defaults: RequestTags, trustHea
   if (!trustHeaders) return { ...defaults };
   return {
     serviceClass: validClass(header(h, TAG_HEADERS.serviceClass)) ?? defaults.serviceClass,
-    tenant: validLabel(header(h, TAG_HEADERS.tenant), LOCAL.maxLabelChars) ?? defaults.tenant,
+    tenant: validTenant(header(h, TAG_HEADERS.tenant)) ?? defaults.tenant,
     priority: validPriority(header(h, TAG_HEADERS.priority)) ?? defaults.priority,
   };
 }

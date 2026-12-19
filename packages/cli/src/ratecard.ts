@@ -12,7 +12,7 @@
  *   /api/public/models; among matching definitions the latest start date wins, then the most recently updated,
  *   and the start date is not compared with the generation time. So a card is written only on or after its
  *   effective date, a same-date correction is sent, and an identical definition is left alone.
- * Neither has been run against a live LiteLLM proxy or Langfuse project.
+ * After the first push, the user opens the model in the gateway and confirms the price matches the card.
  *
  * Gateway secrets come from environment variables, never from flags: AISPENDBOOK_LITELLM_KEY (the proxy's master
  * or admin key), AISPENDBOOK_LANGFUSE_PUBLIC_KEY and AISPENDBOOK_LANGFUSE_SECRET_KEY.
@@ -50,7 +50,7 @@ price of one row (the pool's blended row unless --class names a class). --dry-ru
 without writing. A card is written only on or after its effective date: both gateways apply a price at once.
 LiteLLM: --model-id is the deployment's model_info.id; only that deployment changes. Key: $${RATE_CARD_ENV.litellmKey}.
 Langfuse: keys $${RATE_CARD_ENV.langfusePublic} and $${RATE_CARD_ENV.langfuseSecret}.
-Not yet run against a live LiteLLM proxy or Langfuse project: check the gateway after the first push.
+After the first push, open the model in LiteLLM (or Langfuse) and confirm the price shown matches the card.
 `;
 
 export interface RateCardRow {
@@ -131,16 +131,37 @@ export function langfuseBody(card: RateCard, o: PushOptions, r: RateCardRow): Re
   return { modelName: o.model, matchPattern: `(?i)^${escapeRegex(o.model)}$`, startDate: `${card.effective_date}T00:00:00Z`, unit: "TOKENS", pricingTiers: tiers };
 }
 
-/** Comparable prices of a Langfuse definition by tier, as the server compares them; null when unreadable. */
+function pricePairs(pairs: [string, number][]): string {
+  return pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k}=${v}`).join(",");
+}
+
+/** Comparable prices of a Langfuse definition by tier, as the server compares them (rate_card.py
+ * langfuse_prices): pricingTiers, else the flat `prices` map ({usage type: {price}} or {usage type: price}), else
+ * inputPrice / outputPrice; null when none can be read. */
 export function langfusePrices(m: Record<string, unknown>): string | null {
   const tiers = m.pricingTiers;
   if (Array.isArray(tiers) && tiers.length) {
+    if (tiers.some((t) => t === null || typeof t !== "object" || Array.isArray(t))) return null;
     const out = tiers.map((t: Record<string, unknown>) => {
-      const prices = (t.prices ?? {}) as Record<string, number>;
+      const prices = (t.prices ?? {}) as Record<string, unknown>;
       const name = t.isDefault ? "default" : String(t.name);
-      return `${name}:${Object.keys(prices).sort().map((k) => `${k}=${Number(prices[k])}`).join(",")}`;
+      return `${name}:${pricePairs(Object.entries(prices).map(([k, v]) => [k, Number(v)]))}`;
     });
     return out.sort().join("|");
+  }
+  const flat = m.prices;
+  if (flat && typeof flat === "object" && !Array.isArray(flat) && Object.keys(flat).length) {
+    const pairs = Object.entries(flat as Record<string, unknown>).map(([k, v]): [string, number] => {
+      const p = v !== null && typeof v === "object" ? (v as Record<string, unknown>).price : v;
+      return [k, Number(p ?? 0) || 0];
+    });
+    return `default:${pricePairs(pairs)}`;
+  }
+  if (m.inputPrice != null || m.outputPrice != null) {
+    const pairs: [string, number][] = [];
+    if (m.inputPrice != null) pairs.push(["input", Number(m.inputPrice)]);
+    if (m.outputPrice != null) pairs.push(["output", Number(m.outputPrice)]);
+    return `default:${pricePairs(pairs)}`;
   }
   return null;
 }
@@ -202,14 +223,20 @@ const LANGFUSE_LATER_START = "Langfuse will not apply this definition while the 
 const LANGFUSE_NEWER_OTHER = "The definition Langfuse uses for this name and start date has other prices; this one is newer, so Langfuse uses it.";
 const LANGFUSE_BACKDATED = "Langfuse does not recalculate costs it already stored: generations since {date} keep the price they were costed at, and this card applies to new generations only.";
 
-function stamp(m: Record<string, unknown>): string | null {
-  const v = m.updatedAt ?? m.createdAt;
-  return v ? String(v) : null;
+/** When the definition was last updated (updatedAt, else createdAt) in milliseconds; null when absent or
+ * unreadable. Compared as instants, so two formats of one time agree; a time with no offset is UTC. */
+function stamp(m: Record<string, unknown>): number | null {
+  const v = m.updatedAt || m.createdAt;
+  if (typeof v !== "string" || !v.includes("T")) return null;
+  const withZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(v) ? v : `${v}Z`;
+  const ms = Date.parse(withZone);
+  return Number.isNaN(ms) ? null : ms;
 }
 
 /** Same rule as the server (services/api/app/finance/rate_card.py langfuse_check): among same-dated definitions,
- * Langfuse uses the most recently updated one (updatedAt, else createdAt); without timestamps the card is left
- * alone only when every same-dated definition has its prices. A later-dated definition wins over this card. */
+ * Langfuse uses the most recently updated one (updatedAt, else createdAt, as instants); when any has no readable
+ * timestamp the card is left alone only when every same-dated definition has its prices. A later-dated definition
+ * wins over this card. Checked against the server with shared vectors (test/fixtures/langfuse-check.json). */
 export function langfuseCheck(named: Record<string, unknown>[], body: Record<string, unknown>, day: string): { unchanged: boolean; warnings: string[] } {
   const startOf = (m: Record<string, unknown>) => String(m.startDate ?? "").slice(0, 10);
   const same = named.filter((m) => startOf(m) === day);
@@ -218,8 +245,8 @@ export function langfuseCheck(named: Record<string, unknown>[], body: Record<str
   if (!same.length) return { unchanged: false, warnings };
   const mine = langfusePrices(body);
   let unchanged: boolean;
-  if (same.every((m) => stamp(m))) {
-    const current = same.reduce((a, b) => (String(stamp(b)) > String(stamp(a)) ? b : a));
+  if (same.every((m) => stamp(m) !== null)) {
+    const current = same.reduce((a, b) => (stamp(b)! > stamp(a)! ? b : a));
     unchanged = langfusePrices(current) === mine;
   } else {
     unchanged = same.every((m) => langfusePrices(m) === mine);
@@ -275,7 +302,7 @@ export function formatOutcome(card: RateCard, o: PushOptions, out: PushOutcome):
   ];
   if (out.message) lines.push(out.message);
   if (o.dryRun) lines.push("Dry run: nothing was written.");
-  lines.push("Not yet run against a live LiteLLM proxy or Langfuse project: check the gateway after the first push.");
+  lines.push(`After the first push, open the model in ${o.gateway === "litellm" ? "LiteLLM" : "Langfuse"} and confirm the price shown matches the card.`);
   return lines.join("\n");
 }
 

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli.js";
@@ -52,7 +54,7 @@ describe("rate-card push", () => {
     const { deps, out } = makeDeps();
     expect(await runCli(["rate-card", "--help"], deps)).toBe(0);
     expect(out.join("\n")).toMatch(/--model-id is the deployment's model_info.id/);
-    expect(out.join("\n")).toMatch(/Not yet run against a live LiteLLM proxy/);
+    expect(out.join("\n")).toMatch(/After the first push, open the model in LiteLLM \(or Langfuse\) and confirm the price shown matches the card/);
   });
 
   it("LiteLLM: a dry run reads the proxy and writes nothing; a push changes only the deployment with that model id", async () => {
@@ -61,6 +63,8 @@ describe("rate-card push", () => {
     expect(await runRateCard([...LITELLM, "--dry-run"], deps, io(http))).toBe(0);
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
     expect(out.join("\n")).toMatch(/planned: PATCH http:\/\/127.0.0.1:4000\/model\/m-1\/update/);
+    expect(out.join("\n")).toMatch(/After the first push, open the model in LiteLLM and confirm the price shown matches the card\./);
+    expect(out.join("\n")).not.toMatch(/live LiteLLM|Not yet run/);
     expect(calls[0]!.headers.authorization).toBe("Bearer spa_token");
 
     expect(await runRateCard(LITELLM, deps, io(http))).toBe(0);
@@ -128,6 +132,22 @@ describe("rate-card push", () => {
     const later = { ...tier(7e-9), startDate: "2026-12-01T00:00:00Z", createdAt: "2026-12-01T00:00:00Z" };
     expect(langfuseCheck([v1, later], tier(3e-9), "2026-11-01").warnings.join(" ")).toMatch(/starting 2026-12-01 exists/);
   });
+
+  // The same test vectors the server's langfuse_check is checked against (services/api/tests/test_langfuse_vectors.py).
+  const vectors = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/langfuse-check.json", import.meta.url)), "utf8")) as {
+    day: string; body: Record<string, unknown>;
+    cases: { name: string; listing: Record<string, unknown>[]; unchanged: boolean; newer_other: boolean; later_start: string | null }[];
+  };
+  for (const v of vectors.cases) {
+    it(`Langfuse agrees with the server: ${v.name}`, () => {
+      const got = langfuseCheck(v.listing, vectors.body, vectors.day);
+      expect(got.unchanged).toBe(v.unchanged);
+      expect(got.warnings.some((w) => w.includes("has other prices"))).toBe(v.newer_other);
+      const later = got.warnings.filter((w) => w.includes("will not apply"));
+      expect(later.length > 0).toBe(v.later_start !== null);
+      if (v.later_start) expect(later[0]).toContain(v.later_start);
+    });
+  }
 
   it("warns when the gateway key would cross the network over plain http", async () => {
     const { http } = fakeHttp(litellmRoutes());

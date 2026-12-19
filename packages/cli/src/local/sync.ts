@@ -9,9 +9,11 @@
  * proxy's check of the server), so the server can tell an idle machine from a silent one.
  *
  * Every sample and heartbeat carries this machine's id (./machine.ts), so the machines of one deployment
- * add up on the server. A minute and class in which some request came back without token counts (a
- * streamed OpenAI-compatible response without stream_options.include_usage) says so with
- * not_reported: ["input_tokens", "output_tokens"], so the planner reads its token figures as unknown.
+ * add up on the server. A minute and class in which some requests came back without token counts (a
+ * streamed OpenAI-compatible response without stream_options.include_usage) says how many with
+ * requests_without_counts; its token counts are those of the other requests, so the server counts the rest of
+ * the minute. Only when no request of it had counts does it also say not_reported: ["input_tokens",
+ * "output_tokens"].
  *
  * --to-file writes the same samples, plus the heartbeats (the last one in each minute), to a file for a
  * site with no outbound connection, in the format below, for an admin to import in the workspace:
@@ -113,9 +115,10 @@ export function toSample(deployment: string, c: MergedClassMinute, beat: { up: n
     service_class: c.service_class,
     tenant: tenantKeys.length === 1 && tenantKeys[0] !== "" ? tenantKeys[0]!.slice(0, L.labelChars) : null,
     priority: only(c.priorities),
-    not_reported: c.without_counts > 0 ? [...UNKNOWN_TOKENS] : [],
+    not_reported: c.requests > 0 && c.without_counts >= c.requests ? [...UNKNOWN_TOKENS] : [],
     machine,
     tenants: tenantShares(c),
+    requests_without_counts: Math.min(cap(c.without_counts, L.count), cap(c.requests, L.count)),
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
@@ -124,7 +127,7 @@ function idleSample(deployment: string, minute: string, source: CapacitySample["
     deployment_id: deployment, minute: wireTime(minute), source, state: stateOf(null, beat), busy_seconds: 0, requests: 0,
     failed_requests: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, max_concurrency: 0, queue_depth_max: null,
     kv_cache_usage_max: null, ttft_p50_ms: null, ttft_p90_ms: null, tpot_p90_ms: null, model_load_seconds: 0, model: null,
-    service_class: null, tenant: null, priority: null, not_reported: [], machine, tenants: [],
+    service_class: null, tenant: null, priority: null, not_reported: [], machine, tenants: [], requests_without_counts: 0,
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
@@ -249,6 +252,8 @@ export interface LocalSyncOutcome {
   dryRun: boolean;
   targets: string[];
   samples: number;
+  /** Samples actually posted (minutes older than the workspace accepts are left out); null when nothing was sent. */
+  sent: number | null;
   firstMinute: string | null;
   lastMinute: string | null;
   requests: PlannedRequest[];
@@ -272,6 +277,13 @@ export interface LocalSyncOptions {
   sleep: (ms: number) => Promise<void>;
   /** --to-file: write the export here instead of sending (the writer creates it 0600 and refuses to overwrite). */
   toFile?: { path: string; write(path: string, text: string): Promise<void> };
+  /** The workspace's backdating window in days, as whoami returns it (capacity_backdate_days); else the default. */
+  acceptDays?: number | null;
+}
+
+/** How far back a sync sends: the workspace's window (whoami) less the clock margin, else the default window. */
+export function syncMaxAgeMs(acceptDays: number | null | undefined): number {
+  return acceptDays ? acceptDays * 86_400_000 - LOCAL.syncClockMarginMinutes * MINUTE_MS : LOCAL.syncMaxAgeMs;
 }
 
 const stateKey = (api: string, deployment: string) => `${api}|${deployment}`;
@@ -310,7 +322,7 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   const floor = retentionStart(o.nowMs);
   const wanted = Math.max(floor, o.sinceMs ?? (last && !Number.isNaN(Date.parse(last)) ? Date.parse(last) - LOCAL.syncOverlapMinutes * MINUTE_MS : floor));
   // Sending: never older than the workspace accepts, or the whole request is refused and the sync is stuck.
-  const acceptedFrom = o.toFile ? floor : Math.ceil((o.nowMs - LOCAL.syncMaxAgeMs) / MINUTE_MS) * MINUTE_MS;
+  const acceptedFrom = o.toFile ? floor : Math.ceil((o.nowMs - syncMaxAgeMs(o.acceptDays)) / MINUTE_MS) * MINUTE_MS;
   const sinceMs = Math.max(wanted, acceptedFrom);
   const sel = selectForDeployment(await o.store.readRows(sinceMs), await o.store.readHeartbeats(sinceMs), o.deployment, o.target);
   const machine = machineId(await o.store.installId(), o.deployment);
@@ -324,7 +336,7 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   }
   if (heartbeat) requests.push({ method: "POST", url: heartbeatEndpoint, body: heartbeat });
   const outcome: LocalSyncOutcome = {
-    deployment: o.deployment, toFile: null, olderLeftOut: false, acceptedDays: null, sha256: null, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
+    deployment: o.deployment, toFile: null, olderLeftOut: false, acceptedDays: o.acceptDays ?? null, sha256: null, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length, sent: null,
     firstMinute: samples[0]?.minute ?? null, lastMinute: samples.at(-1)?.minute ?? null, requests, written: null, heartbeat,
     heartbeatSent: false, error: null,
   };
@@ -348,7 +360,9 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   if (o.dryRun) return outcome;
   if (!o.token) throw new Error("no credential");
   let written = 0;
+  outcome.sent = 0;
   for (const r of requests.filter((x) => x.url === endpoint)) {
+    let posted = (r.body as { samples: CapacitySample[] }).samples.length;
     let res = await postWithRetry(o, LOCAL.capacityPath, r.body);
     const window = res.error && res.status === 422 ? acceptedWindow(res.body) : null;
     if (window) {
@@ -359,6 +373,7 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
       const kept = all.filter((x) => Date.parse(x.minute) >= from);
       outcome.olderLeftOut = outcome.olderLeftOut || kept.length < all.length;
       outcome.acceptedDays = window.days;
+      posted = kept.length;
       res = kept.length ? await postWithRetry(o, LOCAL.capacityPath, { samples: kept }) : { error: null, body: { written: 0 }, status: 200 };
     }
     if (res.error) {
@@ -368,6 +383,7 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
     }
     const w = (res.body as { written?: unknown } | null)?.written;
     written += typeof w === "number" ? w : 0;
+    outcome.sent += posted;
   }
   outcome.written = written;
   if (heartbeat) {
@@ -407,7 +423,7 @@ export function formatLocalSync(o: LocalSyncOutcome): string {
     out.push("", "Nothing was sent (--dry-run).");
     return out.join("\n");
   }
-  out.push(`Sent ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} to ${o.endpoint}.`);
+  out.push(`Sent ${o.sent ?? 0} capacity sample(s) for deployment ${o.deployment}${range} to ${o.endpoint}${o.sent !== null && o.sent < o.samples ? ` (of ${o.samples} built)` : ""}.`);
   if (o.olderLeftOut) out.push(`Minutes older than the workspace accepts (${o.acceptedDays ?? LOCAL.defaultBackdateDays} days) were not sent: sync more often, or export them with --to-file for an admin import.`);
   if (o.written !== null) out.push(`Written: ${o.written}.`);
   if (o.heartbeat) out.push(o.heartbeatSent ? `Heartbeat sent (last seen ${o.heartbeat.at}${o.heartbeat.runtime ? `, ${o.heartbeat.runtime}` : ""}, ${o.heartbeat.models_loaded.length} model(s) loaded).` : "Heartbeat not sent.");

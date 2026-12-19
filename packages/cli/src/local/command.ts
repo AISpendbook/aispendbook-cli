@@ -21,10 +21,11 @@ import { DEFAULTS, ENV, LOCAL, loadConfig } from "../config.js";
 import { MinuteRecorder, type RequestTags } from "./busy.js";
 import { checkExposure, formatCheck, portsToCheck, type PortProbe } from "./check.js";
 import { defaultMetricsUrl, ENGINES, Forwarder, formatStats, hasEngineMetrics, isEngine, pushPath, readSnapshot, type EngineId } from "./forward.js";
-import { CAPACITY_SAMPLE_FIELDS, FIELD_NOTES, HEARTBEAT_FIELDS, safeModelName, UNCLASSED } from "./contract.js";
+import { CAPACITY_SAMPLE_FIELDS, FIELD_NOTES, HEARTBEAT_FIELDS, OTHER_TENANT, safeModelName, UNCLASSED } from "./contract.js";
+import { machineId } from "./machine.js";
 import { addRates, discover, formatStatus, normalizeBase, probeServer, type LocalHttp, type SystemInfo } from "./detect.js";
 import { guardProcess, NodeLocalHttp, NodePortProbe, NodeSystemInfo, waitForSignal } from "./node.js";
-import { isLoopback, LocalProxy, parseListen, TAG_HEADERS, validClass, validLabel, validPriority } from "./proxy.js";
+import { isLoopback, LocalProxy, parseListen, TAG_HEADERS, validClass, validLabel, validPriority, validTenant } from "./proxy.js";
 import { SECRET_ACCOUNTS } from "../secrets.js";
 import { installService, uninstallService, type ServiceDeps } from "./service.js";
 import { buildLocalReport, formatLocalReport } from "./report.js";
@@ -88,13 +89,13 @@ Usage:
                           [--priority N] [--trust-tag-headers] [--deployment ID] [--sync-every 5m [--api URL]]
                           [--allow-lan [--allow-host NAME ...]]
   aispendbook local proxy install-service [the same flags] | uninstall-service
-  aispendbook local report [--since ${LOCAL.reportSince}|7d|YYYY-MM-DD] [--by hour|minute] [--target URL] [--json]
+  aispendbook local report [--since ${LOCAL.reportSince}|7d|YYYY-MM-DD] [--by hour|minute] [--target URL] [--slots N] [--json]
   aispendbook local sync --deployment ID [--target URL] [--since 24h|YYYY-MM-DD] [--dry-run] [--api URL] [--json]
                          [--to-file PATH]
   aispendbook local check [--url URL ...] [--json]
   aispendbook local fields [--json]
   aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID [--url http://127.0.0.1:PORT/metrics]
-                            [--every ${LOCAL.forwardEveryMs / 1000}s] [--dry-run] [--api URL] [--allow-lan]
+                            [--deployment ID] [--every ${LOCAL.forwardEveryMs / 1000}s] [--dry-run] [--api URL] [--allow-lan]
 
 status  Finds servers on 127.0.0.1 at each project's documented default port (Ollama 11434, llama-server 9931
         and 8080, mlx_lm.server 8080, vLLM 8000, SGLang 30000, LM Studio 1234) or at --url, and shows the
@@ -121,7 +122,8 @@ install-service  Writes a launchd agent (macOS) or systemd user unit (Linux) tha
         same flags at login and restarts it when it stops; uninstall-service removes it. No secret is written
         into the service file.
 report  Per hour (or --by minute): busy share, requests, failures, tokens in and out, most requests at once,
-        how long the proxy ran, and the busiest hour. Reads local files only; no account needed.
+        how long the proxy ran, and the busiest hour. Reads local files only; no account needed. --slots N (the
+        runtime's parallel slots) adds, per hour, the minutes with N requests in flight (minutes_at_slots in --json).
 sync    Sends per-minute samples and the last heartbeat to the workspace deployment (the id on the Infrastructure
         page), with an ingestion key (best: one key per machine, scoped to that deployment, saved with
         ${cmd("key save")}) or a sign-in. Each sample names this machine by a hashed id, so the machines of one
@@ -143,7 +145,9 @@ forward Reads the engine's Prometheus /metrics on this machine every --every (de
         9931); a non-loopback --url needs --allow-lan. Snapshots wait in memory while the API cannot be reached and
         are retried. --dry-run reads once and prints the exact body without sending. Only those lines and read
         times are sent: counts, timings and their labels, never prompts. One forwarder per engine replica, each
-        with its own connection: the replicas of a deployment add up. Stop with Ctrl-C.
+        with its own connection: the replicas of a deployment add up. With --deployment (the proxy's deployment on
+        this machine, or $${ENV.deployment}) the push names this machine as the proxy here does, so their shared
+        requests count once and replicas on other machines always count. Stop with Ctrl-C.
 
 Files: <state dir>/${LOCAL.dirName}/ (default ~/${DEFAULTS.stateDirName}/${LOCAL.dirName}), readable by you only, kept ${LOCAL.retentionDays} days.
 --key afk_... works on proxy, sync and forward but shows in ps and shell history: prefer ${cmd("key save")}.
@@ -239,14 +243,18 @@ function fields(args: string[], deps: CliDeps): number {
 }
 
 async function report(args: string[], deps: CliDeps, local: LocalDeps): Promise<number> {
-  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { since: { type: "string" }, by: { type: "string" }, target: { type: "string" }, json: { type: "boolean" } } });
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { since: { type: "string" }, by: { type: "string" }, target: { type: "string" }, json: { type: "boolean" }, slots: { type: "string" } } });
   const by = values.by ?? "hour";
   if (by !== "hour" && by !== "minute") throw new UsageError("--by must be hour or minute");
+  const slots = values.slots === undefined ? null : Number(values.slots);
+  if (slots !== null && (!Number.isInteger(slots) || slots < 1 || slots > LOCAL.maxReportSlots)) {
+    throw new UsageError(`--slots must be a whole number from 1 to ${LOCAL.maxReportSlots}: the runtime's parallel slots (OLLAMA_NUM_PARALLEL, llama-server --parallel)`);
+  }
   const now = local.nowMs();
   const sinceMs = Math.max(parseSince(values.since ?? LOCAL.reportSince, now), retentionStart(now));
   const store = local.store(loadConfig(deps.env, deps.home).stateDir);
   const target = values.target ? urlsOf([values.target])[0] : undefined;
-  const r = buildLocalReport(await store.readRows(sinceMs), await store.readHeartbeats(sinceMs), { sinceMs, nowMs: now, by, target });
+  const r = buildLocalReport(await store.readRows(sinceMs), await store.readHeartbeats(sinceMs), { sinceMs, nowMs: now, by, target, slots });
   deps.output.out(values.json ? JSON.stringify(r, null, 2) : formatLocalReport(r));
   return 0;
 }
@@ -269,9 +277,10 @@ async function sync(args: string[], deps: CliDeps, local: LocalDeps): Promise<nu
   const cred = toFile !== undefined ? null : await app.credential();
   if (!dryRun && toFile === undefined && !cred) throw new UsageError(`Not signed in. Run: ${cmd("login")} (or pass --key afk_... / set ${ENV.ingestionKey}). Nothing is synced anonymously.`);
   const now = local.nowMs();
+  const acceptDays = cred && !dryRun ? await backdateDays(deps, app.config.apiBase, cred.token) : null;
   let o: LocalSyncOutcome;
   try {
-    o = await runLocalSync({
+    o = await runLocalSync({ acceptDays,
       deployment, target: values.target ? urlsOf([values.target])[0] : undefined, sinceMs: values.since ? parseSince(values.since, now) : undefined,
       dryRun, apiBase: app.config.apiBase, token: cred?.token ?? null, version: deps.version, nowMs: now,
       store: local.store(app.config.stateDir), poster: deps.poster, sleep: local.sleep,
@@ -282,6 +291,16 @@ async function sync(args: string[], deps: CliDeps, local: LocalDeps): Promise<nu
   }
   deps.output.out(values.json ? JSON.stringify(o, null, 2) : formatLocalSync(o));
   return o.error ? 1 : 0;
+}
+
+/** The workspace's backdating window (whoami's capacity_backdate_days); null when whoami does not answer or name it. */
+async function backdateDays(deps: CliDeps, apiBase: string, token: string): Promise<number | null> {
+  try {
+    const days = (await deps.workspace.whoami(apiBase, token)).capacityBackdateDays;
+    return typeof days === "number" && days > 0 ? days : null;
+  } catch {
+    return null;
+  }
 }
 
 const PROXY_OPTIONS = {
@@ -374,11 +393,11 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
   if ((values["lan-token"] !== undefined || values["allow-host"]?.length) && !values["allow-lan"]) throw new UsageError("--lan-token and --allow-host work with --allow-lan only");
   const defaults: RequestTags = {
     serviceClass: values.class === undefined ? null : validClass(values.class),
-    tenant: values.tenant === undefined ? null : validLabel(values.tenant, LOCAL.maxLabelChars),
+    tenant: values.tenant === undefined ? null : validTenant(values.tenant),
     priority: values.priority === undefined ? null : validPriority(values.priority),
   };
   if (values.class !== undefined && !defaults.serviceClass) throw new UsageError(`--class must be 1 to ${LOCAL.maxClassChars} characters, and not "${UNCLASSED}"`);
-  if (values.tenant !== undefined && !defaults.tenant) throw new UsageError(`--tenant must be 1 to ${LOCAL.maxLabelChars} characters`);
+  if (values.tenant !== undefined && !defaults.tenant) throw new UsageError(`--tenant must be 1 to ${LOCAL.maxLabelChars} characters, and not "${OTHER_TENANT}" (tenants beyond the per-sample limit are folded into it)`);
   if (values.priority !== undefined && defaults.priority === null) throw new UsageError(`--priority must be a whole number from ${LOCAL.priorityMin} to ${LOCAL.priorityMax}`);
   const deployment = deploymentOf(values.deployment, deps);
 
@@ -440,8 +459,9 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
       say("aispendbook local proxy: sync skipped, no sign-in or ingestion key.");
       return;
     }
-    const o = await runLocalSync({ deployment, target, dryRun: false, apiBase: app.config.apiBase, token: cred.token, version: deps.version, nowMs: local.nowMs(), store, poster: deps.poster, sleep: local.sleep });
-    say(o.error ? `aispendbook local proxy: sync stopped: ${o.error}` : `aispendbook local proxy: synced ${o.samples} sample(s) to ${deployment}.`);
+    const acceptDays = await backdateDays(deps, app.config.apiBase, cred.token);
+    const o = await runLocalSync({ deployment, target, dryRun: false, apiBase: app.config.apiBase, token: cred.token, version: deps.version, nowMs: local.nowMs(), store, poster: deps.poster, sleep: local.sleep, acceptDays });
+    say(o.error ? `aispendbook local proxy: sync stopped: ${o.error}` : `aispendbook local proxy: synced ${o.sent ?? 0} sample(s) to ${deployment}.`);
   };
 
   const px = new LocalProxy({
@@ -511,6 +531,7 @@ async function forward(args: string[], deps: CliDeps, local: LocalDeps): Promise
     options: {
       engine: { type: "string" }, url: { type: "string" }, connection: { type: "string" }, every: { type: "string" },
       "dry-run": { type: "boolean" }, key: { type: "string" }, api: { type: "string" }, "allow-lan": { type: "boolean" },
+      deployment: { type: "string" },
     },
   });
   const say = (t: string) => deps.output.err(t);
@@ -538,12 +559,16 @@ async function forward(args: string[], deps: CliDeps, local: LocalDeps): Promise
   if (!/^https?:\/\//.test(app.config.apiBase)) throw new UsageError("--api must start with https:// or http://");
   const endpoint = `${app.config.apiBase}${pushPath(connection)}`;
   const hint = runtimeInfo(ENGINES[engine].runtime).metricsHint;
+  // With the deployment, the push names this machine by the id the proxy on it sends, so the server supersedes the
+  // engine's counts only in minutes that proxy measured, and replicas on other machines always count.
+  const deployment = deploymentOf(values.deployment, deps);
+  const machine = deployment ? machineId(await local.store(app.config.stateDir).installId(), deployment) : undefined;
 
   if (values["dry-run"]) {
     const r = await readSnapshot(local.http, url, local.nowMs, engine);
     deps.output.out([
       r.problem ? `Read ${url}: ${r.problem}.${r.status === 404 && hint ? ` ${hint}` : ""}` : `Read ${url}: ${r.snapshot && "text" in r.snapshot && !hasEngineMetrics(r.snapshot.text, engine) ? `the text has no ${ENGINES[engine].prefix} metrics; check --engine and --url.` : "ok."}`,
-      ...(r.snapshot ? ["Would send:", "", `POST ${endpoint}`, JSON.stringify({ snapshots: [r.snapshot] }, null, 2)] : []),
+      ...(r.snapshot ? ["Would send:", "", `POST ${endpoint}`, JSON.stringify({ snapshots: [r.snapshot], ...(machine ? { machine } : {}) }, null, 2)] : []),
       "",
       "Nothing was sent (--dry-run).",
     ].join("\n"));
@@ -558,7 +583,7 @@ async function forward(args: string[], deps: CliDeps, local: LocalDeps): Promise
 
   let stopFatal!: () => void;
   const fatal = new Promise<void>((r) => (stopFatal = r));
-  const fwd = new Forwarder({ engine, url, connectionId: connection, apiBase: app.config.apiBase, token: key, poster: deps.poster, http: local.http, nowMs: local.nowMs, sleep: local.sleep, log: say, onFatal: () => stopFatal() });
+  const fwd = new Forwarder({ engine, url, connectionId: connection, machine, apiBase: app.config.apiBase, token: key, poster: deps.poster, http: local.http, nowMs: local.nowMs, sleep: local.sleep, log: say, onFatal: () => stopFatal() });
   // The first read checks that this is the engine's /metrics before anything is sent.
   const first = await fwd.read();
   if (first.status === 404) throw new UsageError(`${url} answered 404: no metrics there.${hint ? ` ${hint}` : ""}`);

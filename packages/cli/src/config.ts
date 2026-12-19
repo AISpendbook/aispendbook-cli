@@ -119,6 +119,8 @@ export const LOCAL = {
   priorityMax: 1000,
   /** Busiest hours listed in the local report. */
   reportTopHours: 5,
+  /** `local report --slots`: the most parallel slots accepted (CapacitySampleInput.max_concurrency's bound). */
+  maxReportSlots: 10_000_000,
   /**
    * `local forward`: engine /metrics snapshots to POST {api}/api/v1/ingest/push/{connection_id}. The limits
    * mirror services/api/app/core/config.py: capacity_engine_max_snapshots_per_push (30),

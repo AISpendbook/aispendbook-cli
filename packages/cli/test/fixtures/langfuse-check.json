@@ -1,0 +1,36 @@
+{
+  "about": "Shared test vectors: the server (services/api/app/finance/rate_card.py langfuse_check) and the CLI (packages/cli/src/ratecard.ts langfuseCheck) must give the same answer for each listing. unchanged: the card's definition is already the one Langfuse uses; newer_other: the warning that the definition in use has other prices; later_start: the later start date warned about, or null.",
+  "day": "2026-11-01",
+  "body": {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00Z", "unit": "TOKENS", "pricingTiers": [{"name": "Standard", "isDefault": true, "priority": 0, "conditions": [], "prices": {"input": 2e-7, "output": 8e-7}}]},
+  "cases": [
+    {"name": "no definition", "listing": [], "unchanged": false, "newer_other": false, "later_start": null},
+    {"name": "same tiers", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-02T00:00:00.000Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 2e-7, "output": 8e-7}}]}]},
+    {"name": "flat prices map, same", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-02T00:00:00Z", "prices": {"input": {"price": 2e-7}, "output": {"price": 8e-7}}}]},
+    {"name": "flat prices map of numbers, same", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "prices": {"input": 2e-7, "output": 8e-7}}]},
+    {"name": "flat prices map, other", "unchanged": false, "newer_other": true, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "prices": {"input": {"price": 3e-7}, "output": {"price": 8e-7}}}]},
+    {"name": "inputPrice and outputPrice, same", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "inputPrice": 2e-7, "outputPrice": 8e-7}]},
+    {"name": "inputPrice and outputPrice, other", "unchanged": false, "newer_other": true, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "inputPrice": 2e-7, "outputPrice": 9e-7}]},
+    {"name": "prices as strings", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "x", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": "0.0000002", "output": "0.0000008"}}]}]},
+    {"name": "rollback: the newest has other prices", "unchanged": false, "newer_other": true, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 2e-7, "output": 8e-7}}]},
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T02:00:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 9e-6, "output": 9e-6}}]}]},
+    {"name": "timestamps in two formats: compared as instants, not text", "unchanged": false, "newer_other": true, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00.500Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 9e-6, "output": 9e-6}}]},
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 2e-7, "output": 8e-7}}]}]},
+    {"name": "an offset timestamp", "unchanged": true, "newer_other": false, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00+02:00", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 9e-6, "output": 9e-6}}]},
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T00:30:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 2e-7, "output": 8e-7}}]}]},
+    {"name": "a timestamp that cannot be read: every same-dated definition must match", "unchanged": false, "newer_other": true, "later_start": null, "listing": [
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "yesterday", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 9e-6, "output": 9e-6}}]},
+      {"modelName": "llama-own", "startDate": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 2e-7, "output": 8e-7}}]}]},
+    {"name": "a later start date", "unchanged": false, "newer_other": false, "later_start": "2026-12-01", "listing": [
+      {"modelName": "llama-own", "startDate": "2026-12-01T00:00:00.000Z", "updatedAt": "2026-11-19T01:00:00Z", "pricingTiers": [{"name": "Standard", "isDefault": true, "prices": {"input": 9e-6, "output": 9e-6}}]}]}
+  ]
+}
