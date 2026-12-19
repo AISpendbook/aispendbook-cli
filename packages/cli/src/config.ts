@@ -59,6 +59,11 @@ export const LOCAL = {
   minutesFileName: "minutes.jsonl",
   heartbeatsFileName: "heartbeats.jsonl",
   syncStateFileName: "sync-state.json",
+  /** A random id for this install, hashed with the deployment id into the machine id (local/machine.ts). */
+  installIdFileName: "install-id",
+  /** `local sync --to-file`: the format name the workspace's admin file import checks, and the sync state key prefix. */
+  exportFormat: "aispendbook.capacity.v1",
+  exportStatePrefix: "file:",
   /** Rows and heartbeats older than this are removed when the proxy starts and every hour after. */
   retentionDays: 30,
   pruneIntervalMs: 60 * 60_000,
@@ -80,8 +85,14 @@ export const LOCAL = {
   parseMaxLineBytes: 1024 * 1024,
   /** On sync, minutes this far before the last one sent are sent again (a resend replaces, never adds). */
   syncOverlapMinutes: 10,
+  /** The workspace accepts samples and heartbeats at most capacity_backdate_days old (3 by default); a sync sends
+   * nothing older than this, less a margin for the clock, and says so (--to-file has no such limit). */
+  syncMaxAgeMs: 3 * 86_400_000 - 10 * 60_000,
   /** One capacity POST is given up (and retried) after this long. */
   syncPostTimeoutMs: 30_000,
+  /** --allow-lan: a generated LAN token has this many random bytes; a given one at least this many characters. */
+  lanTokenBytes: 24,
+  lanTokenMinChars: 16,
   /** --sync-every: the shortest interval allowed. */
   minSyncEveryMs: 60_000,
   capacityPath: "/api/v1/ingest/capacity",
@@ -112,6 +123,8 @@ export const LOCAL = {
   forwardReadTimeoutMs: 10_000,
   forwardMaxSnapshotsPerPost: 30,
   forwardMaxSnapshotBytes: 2_000_000,
+  /** The most of a raw /metrics answer read before filtering (engines with many adapters or ranks expose a lot). */
+  forwardMaxReadBytes: 16 * 1024 * 1024,
   forwardMaxPostBytes: 4 * 1024 * 1024,
   /** Snapshots kept while the API cannot be reached; the oldest are dropped past this. */
   forwardMaxQueueBytes: 64 * 1024 * 1024,
@@ -145,6 +158,7 @@ export const ENV = {
   home: "AISPENDBOOK_HOME", // directory of the sync state file
   deployment: "AISPENDBOOK_DEPLOYMENT", // `local proxy` and `local sync`: the workspace deployment id
   connection: "AISPENDBOOK_CONNECTION", // `local forward`: the engine metrics connection id
+  lanToken: "AISPENDBOOK_LAN_TOKEN", // `local proxy --allow-lan`: the token every request must carry
   claudeConfigDir: "CLAUDE_CONFIG_DIR", // Claude Code's own variable (comma-separated list allowed)
   codexHome: "CODEX_HOME", // Codex CLI's own variable
   geminiHome: "GEMINI_CLI_HOME", // Gemini CLI's home override (holds .gemini)

@@ -62,6 +62,10 @@ export interface ClassMinute {
   busy_ms: number;
   max_concurrency: number;
   model_load_ms: number;
+  /** Ollama prompt_eval_duration summed (prompt processing time), and the prompt tokens it covered. Absent in rows
+   * written before it was recorded. */
+  prefill_ms?: number;
+  prefill_tokens?: number;
   ttft_p50_ms: number | null;
   ttft_p90_ms: number | null;
   tpot_p90_ms: number | null;
@@ -100,6 +104,8 @@ interface ClassBucket {
   busyMs: number;
   max: number;
   loadMs: number;
+  prefillMs: number;
+  prefillTokens: number;
   ttfts: number[];
   tpots: number[];
   models: Set<string>;
@@ -171,6 +177,10 @@ export class MinuteRecorder implements RequestObserver {
       c.output += k.outputTokens ?? 0;
       c.cached += k.cachedInputTokens ?? 0;
       if (k.loadMs !== null) c.loadMs += k.loadMs;
+      if (typeof k.prefillMs === "number") {
+        c.prefillMs += k.prefillMs;
+        c.prefillTokens += k.inputTokens ?? 0;
+      }
       if (k.tpotMs !== null) c.tpots.push(k.tpotMs);
       if (k.model) c.models.add(k.model);
     } else if (r.outcome === "ok" && (r.status === null || r.status < 400)) {
@@ -250,6 +260,7 @@ export class MinuteRecorder implements RequestObserver {
         requests: c.requests, failed_requests: c.failed, no_response: c.noResponse, client_errors: c.clientErrors,
         without_counts: c.withoutCounts, input_tokens: c.input, output_tokens: c.output, cached_input_tokens: c.cached,
         busy_ms: round(c.busyMs), max_concurrency: c.max, model_load_ms: round(c.loadMs),
+        prefill_ms: round(c.prefillMs), prefill_tokens: c.prefillTokens,
         ttft_p50_ms: roundOrNull(percentile(c.ttfts, 50)), ttft_p90_ms: roundOrNull(percentile(c.ttfts, 90)),
         tpot_p90_ms: roundOrNull(percentile(c.tpots, 90)),
         models: [...c.models].sort(), priorities: [...c.priorities].sort((a, z) => a - z), tenants,
@@ -275,7 +286,7 @@ export class MinuteRecorder implements RequestObserver {
     if (!c) {
       c = {
         serviceClass, requests: 0, failed: 0, noResponse: 0, clientErrors: 0, withoutCounts: 0, input: 0, output: 0, cached: 0,
-        busyMs: 0, max: 0, loadMs: 0, ttfts: [], tpots: [], models: new Set(), priorities: new Set(), tenants: new Map(),
+        busyMs: 0, max: 0, loadMs: 0, prefillMs: 0, prefillTokens: 0, ttfts: [], tpots: [], models: new Set(), priorities: new Set(), tenants: new Map(),
       };
       b.classes.set(key, c);
     }

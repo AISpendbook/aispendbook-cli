@@ -8,7 +8,10 @@
  *   local check     is a model server open to your network?
  *   local fields    every field `local sync` can send
  *   local forward   post an engine's /metrics snapshots to its engine metrics connection
+ *   local proxy install-service | uninstall-service   run the proxy under launchd or systemd
  */
+import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { App, UsageError } from "../app.js";
@@ -22,6 +25,8 @@ import { CAPACITY_SAMPLE_FIELDS, FIELD_NOTES, HEARTBEAT_FIELDS, safeModelName, U
 import { addRates, discover, formatStatus, normalizeBase, probeServer, type LocalHttp, type SystemInfo } from "./detect.js";
 import { guardProcess, NodeLocalHttp, NodePortProbe, NodeSystemInfo, waitForSignal } from "./node.js";
 import { isLoopback, LocalProxy, parseListen, TAG_HEADERS, validClass, validLabel, validPriority } from "./proxy.js";
+import { SECRET_ACCOUNTS } from "../secrets.js";
+import { installService, uninstallService, type ServiceDeps } from "./service.js";
 import { buildLocalReport, formatLocalReport } from "./report.js";
 import { NodeLocalStore, retentionStart, type LocalHeartbeat, type LocalStore } from "./store.js";
 import { runtimeInfo } from "./runtimes.js";
@@ -41,6 +46,21 @@ export interface LocalDeps {
   every(ms: number, fn: () => void): () => void;
   /** Keeps the proxy serving through unexpected errors; returns the function that removes the guard. */
   guard?(log: (line: string) => void): () => void;
+  /** The user id for launchd's gui/<uid> domain. */
+  uid?(): number;
+  /** How a service starts this CLI: [node, the CLI script]. */
+  selfCommand?(): string[];
+}
+
+function selfCommand(): string[] {
+  const script = process.argv[1] ?? "";
+  let path = script;
+  try {
+    path = realpathSync(script);
+  } catch {
+    path = script;
+  }
+  return [process.execPath, path];
 }
 
 export function nodeLocalDeps(): LocalDeps {
@@ -65,44 +85,68 @@ export const LOCAL_HELP = `aispendbook local: local and self-hosted model server
 Usage:
   aispendbook local [status] [--url URL ...] [--interval SECONDS] [--json]
   aispendbook local proxy [--target ${LOCAL.proxyTarget}] [--listen ${LOCAL.proxyListen}] [--class X] [--tenant Y]
-                          [--priority N] [--deployment ID] [--sync-every 5m [--key afk_...] [--api URL]] [--allow-lan]
+                          [--priority N] [--trust-tag-headers] [--deployment ID] [--sync-every 5m [--api URL]]
+                          [--allow-lan [--allow-host NAME ...]]
+  aispendbook local proxy install-service [the same flags] | uninstall-service
   aispendbook local report [--since ${LOCAL.reportSince}|7d|YYYY-MM-DD] [--by hour|minute] [--target URL] [--json]
-  aispendbook local sync --deployment ID [--target URL] [--since 24h|YYYY-MM-DD] [--dry-run] [--key afk_...] [--api URL] [--json]
+  aispendbook local sync --deployment ID [--target URL] [--since 24h|YYYY-MM-DD] [--dry-run] [--api URL] [--json]
+                         [--to-file PATH]
   aispendbook local check [--url URL ...] [--json]
   aispendbook local fields [--json]
   aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID [--url http://127.0.0.1:PORT/metrics]
-                            [--every ${LOCAL.forwardEveryMs / 1000}s] [--dry-run] [--key afk_...] [--api URL] [--allow-lan]
+                            [--every ${LOCAL.forwardEveryMs / 1000}s] [--dry-run] [--api URL] [--allow-lan]
 
 status  Finds servers on 127.0.0.1 at each project's documented default port (Ollama 11434, llama-server 9931
-        and 8080, vLLM 8000, SGLang 30000, LM Studio 1234) or at --url, and shows the runtime, loaded models with
-        their sizes, engine metrics where the server exposes them, and this machine's RAM. --interval reads the
-        engine counters twice, SECONDS apart, and shows what was served per second. GET requests only.
+        and 8080, mlx_lm.server 8080, vLLM 8000, SGLang 30000, LM Studio 1234) or at --url, and shows the
+        runtime, the models the server says are loaded (with sizes), parallel slots where the runtime reports
+        them (and where they are set when it does not), engine metrics where exposed, this machine's RAM and,
+        on macOS, sysctl iogpu.wired_limit_mb (read only). --interval reads the engine counters twice, SECONDS
+        apart, and shows what was served per second. GET requests only.
 proxy   Pass-through proxy in front of the server at --target. Point your app at the --listen address. Streams
         responses through unbuffered and records, per minute: busy time (at least one request in flight),
-        requests, failures, tokens in and out, most requests at once, and model load time. Tags per request:
-        ${TAG_HEADERS.serviceClass}, ${TAG_HEADERS.tenant} and ${TAG_HEADERS.priority} headers (removed before
-        forwarding), else --class, --tenant and --priority. Prompts and responses are never stored or sent.
-        Listens on loopback only; another address needs --allow-lan. If the proxy stops, point your app back at
-        the server directly. --sync-every sends the minutes to --deployment while it runs. Stop with Ctrl-C.
+        requests, failures, tokens in and out, most requests at once, model load and prompt processing time.
+        Tags: --class, --tenant and --priority apply to every request on this port (run one port per team for
+        chargeback). --trust-tag-headers reads ${TAG_HEADERS.serviceClass}, ${TAG_HEADERS.tenant} and
+        ${TAG_HEADERS.priority} from requests instead (only behind a gateway you trust: any client could set
+        them). X-Spendbook-* headers are removed before forwarding either way. Prompts and responses are never
+        stored or sent. Listens on loopback only. --allow-lan listens on another address and then requires a
+        LAN token on every request (Proxy-Authorization: Bearer <token>, or Authorization when the server
+        needs no key of its own); the token comes from $${ENV.lanToken} or the OS keychain, or is generated,
+        saved there and printed once. With --allow-lan the Host header must be loopback, an address of this
+        machine, or a name given with --allow-host. Metering never breaks a response, but the proxy itself
+        is not fail-open: if it stops, clients get "connection refused". Run it with install-service and list
+        the server's own address as your client's fallback. --sync-every sends the minutes to --deployment
+        while it runs (with a key saved by aispendbook key save, $${ENV.ingestionKey}, or a sign-in).
+install-service  Writes a launchd agent (macOS) or systemd user unit (Linux) that runs local proxy with the
+        same flags at login and restarts it when it stops; uninstall-service removes it. No secret is written
+        into the service file.
 report  Per hour (or --by minute): busy share, requests, failures, tokens in and out, most requests at once,
         how long the proxy ran, and the busiest hour. Reads local files only; no account needed.
 sync    Sends per-minute samples and the last heartbeat to the workspace deployment (the id on the Infrastructure
-        page), signed in (${cmd("login")}) or with an ingestion key. Sending again replaces, never adds.
-        --dry-run prints the exact JSON and sends nothing.
+        page), with an ingestion key (best: one key per machine, scoped to that deployment, saved with
+        ${cmd("key save")}) or a sign-in. Each sample names this machine by a hashed id, so the machines of one
+        deployment add up. Sending again replaces, never adds. The server accepts samples and heartbeats at most a
+        few days old (capacity_backdate_days, 3 by default); sync at least that often, or use --to-file.
+        --dry-run prints the exact JSON and sends nothing. --to-file PATH writes the samples and heartbeats to a
+        file instead (0600, nothing sent), with a SHA-256 digest, for an admin to import on a site with no
+        outbound connection.
 check   Is a model server reachable from your network (bound to a network interface) or loopback only? Exits 1
         when one is open to the network. Read-only.
 fields  Every field local sync can send. Nothing else is ever sent.
 forward Reads the engine's Prometheus /metrics on this machine every --every (default ${LOCAL.forwardEveryMs / 1000}s, ${LOCAL.forwardMinEveryMs / 1000}s to
-        ${LOCAL.forwardMaxEveryMs / 1000}s) and posts the text unchanged, with the time it was read, to the engine metrics connection
+        ${LOCAL.forwardMaxEveryMs / 1000}s) and posts only the sample lines of the metrics the server reads (model paths in labels cut
+        to file names; no comments, no other metric), with the time it was read, to the engine metrics connection
         --connection (a vLLM, SGLang or llama.cpp connection with push delivery, created on the Integrations page):
         POST {api}${LOCAL.pushPathPrefix}{connection}. A read that fails is sent as a failed read, so the minute counts
-        as down. Needs a sign-in (${cmd("login")}, as an admin) or an ingestion key (--key afk_... or
-        $${ENV.ingestionKey}). --url defaults to the engine's default port on 127.0.0.1 (vLLM 8000, SGLang 30000, llama-server
+        as down; a gap with no posts is no data, not downtime. Needs an ingestion key with the push scope (saved
+        with ${cmd("key save")}, or $${ENV.ingestionKey}) or a sign-in as an admin. --url defaults to the engine's default port on 127.0.0.1 (vLLM 8000, SGLang 30000, llama-server
         9931); a non-loopback --url needs --allow-lan. Snapshots wait in memory while the API cannot be reached and
-        are retried. --dry-run reads once and prints the exact body without sending. Only the metrics text and read
-        times are sent: counts, timings and model names, never prompts. Stop with Ctrl-C.
+        are retried. --dry-run reads once and prints the exact body without sending. Only those lines and read
+        times are sent: counts, timings and their labels, never prompts. One forwarder per engine replica, each
+        with its own connection: the replicas of a deployment add up. Stop with Ctrl-C.
 
 Files: <state dir>/${LOCAL.dirName}/ (default ~/${DEFAULTS.stateDirName}/${LOCAL.dirName}), readable by you only, kept ${LOCAL.retentionDays} days.
+--key afk_... works on proxy, sync and forward but shows in ps and shell history: prefer ${cmd("key save")}.
 --deployment can also come from $${ENV.deployment}, and --connection from $${ENV.connection}.
 `;
 
@@ -150,13 +194,14 @@ async function status(args: string[], deps: CliDeps, local: LocalDeps): Promise<
   const reports = await discover(local.http, urls);
   if (interval) await addRates(local.http, reports, interval, local.sleep);
   const sys = local.system;
+  const wiredLimitMb = (await sys.gpuWiredLimitMb?.()) ?? null;
   if (values.json) {
     deps.output.out(JSON.stringify({
-      system: { platform: sys.platform(), arch: sys.arch(), cpu_model: sys.cpuModel(), cpu_threads: sys.cpuCount(), total_memory_bytes: sys.totalMemBytes() },
+      system: { platform: sys.platform(), arch: sys.arch(), cpu_model: sys.cpuModel(), cpu_threads: sys.cpuCount(), total_memory_bytes: sys.totalMemBytes(), gpu_wired_limit_mb: wiredLimitMb },
       servers: reports,
     }, null, 2));
   } else {
-    deps.output.out(formatStatus(reports, sys, { urlsGiven: urls.length > 0 }));
+    deps.output.out(formatStatus(reports, sys, { urlsGiven: urls.length > 0, wiredLimitMb }));
   }
   return 0;
 }
@@ -209,15 +254,20 @@ async function report(args: string[], deps: CliDeps, local: LocalDeps): Promise<
 async function sync(args: string[], deps: CliDeps, local: LocalDeps): Promise<number> {
   const { values } = parseArgs({
     args, strict: true, allowPositionals: false,
-    options: { deployment: { type: "string" }, target: { type: "string" }, since: { type: "string" }, "dry-run": { type: "boolean" }, key: { type: "string" }, api: { type: "string" }, json: { type: "boolean" } },
+    options: { deployment: { type: "string" }, target: { type: "string" }, since: { type: "string" }, "dry-run": { type: "boolean" }, key: { type: "string" }, api: { type: "string" }, json: { type: "boolean" }, "to-file": { type: "string" } },
   });
   const deployment = deploymentOf(values.deployment, deps);
   if (!deployment) throw new UsageError(`--deployment is required: the deployment id from the Infrastructure page (or set ${ENV.deployment}).`);
   const app = new App(deps, { api: values.api, key: values.key });
   if (!/^https?:\/\//.test(app.config.apiBase)) throw new UsageError("--api must start with https:// or http://");
   const dryRun = values["dry-run"] === true;
-  const cred = await app.credential();
-  if (!dryRun && !cred) throw new UsageError(`Not signed in. Run: ${cmd("login")} (or pass --key afk_... / set ${ENV.ingestionKey}). Nothing is synced anonymously.`);
+  const toFile = values["to-file"];
+  if (toFile !== undefined) {
+    if (!toFile.trim()) throw new UsageError("--to-file needs a file path");
+    if (!dryRun && (await exists(deps, toFile))) throw new UsageError(`${toFile} already exists; choose a new file name.`);
+  }
+  const cred = toFile !== undefined ? null : await app.credential();
+  if (!dryRun && toFile === undefined && !cred) throw new UsageError(`Not signed in. Run: ${cmd("login")} (or pass --key afk_... / set ${ENV.ingestionKey}). Nothing is synced anonymously.`);
   const now = local.nowMs();
   let o: LocalSyncOutcome;
   try {
@@ -225,6 +275,7 @@ async function sync(args: string[], deps: CliDeps, local: LocalDeps): Promise<nu
       deployment, target: values.target ? urlsOf([values.target])[0] : undefined, sinceMs: values.since ? parseSince(values.since, now) : undefined,
       dryRun, apiBase: app.config.apiBase, token: cred?.token ?? null, version: deps.version, nowMs: now,
       store: local.store(app.config.stateDir), poster: deps.poster, sleep: local.sleep,
+      toFile: toFile === undefined ? undefined : { path: toFile, write: (path, text) => deps.fs.writeText(path, text) },
     });
   } catch (e) {
     throw new UsageError((e as Error).message);
@@ -233,14 +284,73 @@ async function sync(args: string[], deps: CliDeps, local: LocalDeps): Promise<nu
   return o.error ? 1 : 0;
 }
 
+const PROXY_OPTIONS = {
+  target: { type: "string" }, listen: { type: "string" }, class: { type: "string" }, tenant: { type: "string" }, priority: { type: "string" },
+  deployment: { type: "string" }, "allow-lan": { type: "boolean" }, "sync-every": { type: "string" }, key: { type: "string" }, api: { type: "string" },
+  "trust-tag-headers": { type: "boolean" }, "lan-token": { type: "string" }, "allow-host": { type: "string", multiple: true },
+} as const;
+
+async function exists(deps: CliDeps, path: string): Promise<boolean> {
+  try {
+    await deps.fs.readText(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The LAN token: $AISPENDBOOK_LAN_TOKEN or --lan-token, else the one in the OS keychain, else a new one saved there. */
+async function lanToken(app: App, deps: CliDeps, flag: string | undefined): Promise<{ token: string; created: boolean; where: string }> {
+  const given = flag?.trim() || deps.env[ENV.lanToken]?.trim();
+  if (given) {
+    if (given.length < LOCAL.lanTokenMinChars) throw new UsageError(`The LAN token must be at least ${LOCAL.lanTokenMinChars} characters.`);
+    return { token: given, created: false, where: flag ? "--lan-token" : ENV.lanToken };
+  }
+  const secrets = await app.secrets();
+  const saved = await secrets.get(SECRET_ACCOUNTS.lanToken);
+  if (saved) return { token: saved, created: false, where: secrets.where };
+  const token = randomBytes(LOCAL.lanTokenBytes).toString("base64url");
+  await secrets.set(SECRET_ACCOUNTS.lanToken, token);
+  return { token, created: true, where: secrets.lastWhere };
+}
+
+async function proxyService(sub: "install-service" | "uninstall-service", args: string[], deps: CliDeps, local: LocalDeps): Promise<number> {
+  const app = new App(deps);
+  const sd: ServiceDeps = {
+    platform: local.system.platform(), home: deps.home, uid: local.uid?.() ?? process.getuid?.() ?? 0, run: deps.runner ?? { run: async () => null },
+    files: { writeText: (p, t) => deps.fs.writeText(p, t), removeFile: (p) => deps.fs.removeFile(p) },
+    command: local.selfCommand?.() ?? selfCommand(), logDir: local.store(app.config.stateDir).dir,
+    env: Object.fromEntries([ENV.home, ENV.apiBase, ENV.deployment].flatMap((k) => (deps.env[k] ? [[k, deps.env[k]!]] : []))),
+  };
+  if (sub === "uninstall-service") {
+    if (args.length) throw new UsageError("uninstall-service takes no flags");
+    const r = await uninstallService(sd);
+    deps.output.out(`${r.detail} (${r.path})`);
+    return 0;
+  }
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: PROXY_OPTIONS });
+  if (values.key !== undefined || values["lan-token"] !== undefined) {
+    throw new UsageError(`install-service writes no secret into the service file: save the ingestion key with ${cmd("key save")} (the LAN token is kept in the OS keychain for you), and leave out --key and --lan-token.`);
+  }
+  const notes: string[] = [];
+  if (values["sync-every"] !== undefined) {
+    const saved = await (await app.secrets()).get(SECRET_ACCOUNTS.ingestionKey);
+    if (!saved && !(await app.auth.accessToken(app.config.apiBase))) {
+      throw new UsageError(`--sync-every in a service needs an ingestion key saved with ${cmd("key save")} (or a sign-in): the service cannot read $${ENV.ingestionKey}.`);
+    }
+  }
+  if (values["allow-lan"]) {
+    const t = await lanToken(app, deps, undefined);
+    notes.push(t.created ? `LAN token (shown once; kept in ${t.where}): ${t.token}` : `The proxy uses the LAN token kept in ${t.where}.`);
+  }
+  const r = await installService(sd, args);
+  deps.output.out([`${r.ok ? "Installed" : "Wrote, but could not start"} ${r.path}. ${r.detail}`, ...notes].join("\n"));
+  return r.ok ? 0 : 1;
+}
+
 async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<number> {
-  const { values } = parseArgs({
-    args, strict: true, allowPositionals: false,
-    options: {
-      target: { type: "string" }, listen: { type: "string" }, class: { type: "string" }, tenant: { type: "string" }, priority: { type: "string" },
-      deployment: { type: "string" }, "allow-lan": { type: "boolean" }, "sync-every": { type: "string" }, key: { type: "string" }, api: { type: "string" },
-    },
-  });
+  if (args[0] === "install-service" || args[0] === "uninstall-service") return proxyService(args[0], args.slice(1), deps, local);
+  const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: PROXY_OPTIONS });
   const say = (t: string) => deps.output.err(t);
   let target: string;
   let listen: { host: string; port: number };
@@ -250,12 +360,11 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
   } catch (e) {
     throw new UsageError((e as Error).message);
   }
-  if (!isLoopback(listen.host)) {
-    if (!values["allow-lan"]) {
-      throw new UsageError(`--listen ${listen.host} is not a loopback address. The proxy forwards to your model server without authentication, so it listens on this machine only unless you pass --allow-lan.`);
-    }
-    say(`WARNING: listening on ${listen.host}, not loopback. Any device that can reach ${listen.host}:${listen.port} can use your model server through this proxy, without authentication.`);
+  if (!isLoopback(listen.host) && !values["allow-lan"]) {
+    throw new UsageError(`--listen ${listen.host} is not a loopback address. The proxy listens on this machine only unless you pass --allow-lan, which then requires a token on every request.`);
   }
+  if (values["lan-token"] !== undefined) say(`WARNING: --lan-token puts the token in your shell history and in the process list (ps). Use ${ENV.lanToken}, or let the proxy keep it in the OS keychain.`);
+  if ((values["lan-token"] !== undefined || values["allow-host"]?.length) && !values["allow-lan"]) throw new UsageError("--lan-token and --allow-host work with --allow-lan only");
   const defaults: RequestTags = {
     serviceClass: values.class === undefined ? null : validClass(values.class),
     tenant: values.tenant === undefined ? null : validLabel(values.tenant, LOCAL.maxLabelChars),
@@ -268,11 +377,20 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
 
   let syncEvery: number | null = null;
   const app = new App(deps, { api: values.api, key: values.key });
+  let lan: { token: string; created: boolean; where: string } | null = null;
+  const allowedHosts = new Set<string>();
+  if (values["allow-lan"]) {
+    lan = await lanToken(app, deps, values["lan-token"]);
+    for (const a of local.system.ipv4Addresses()) allowedHosts.add(a.address.toLowerCase());
+    if (!isLoopback(listen.host) && listen.host !== "0.0.0.0" && listen.host !== "::") allowedHosts.add(listen.host.toLowerCase());
+    for (const h of (values["allow-host"] ?? []).flatMap((v) => v.split(",")).map((v) => v.trim().toLowerCase()).filter(Boolean)) allowedHosts.add(h);
+    say(`Listening beyond loopback: every request needs the LAN token (Proxy-Authorization: Bearer <token>), and the Host must be loopback or one of: ${[...allowedHosts].join(", ") || "(none; add names with --allow-host)"}.`);
+  }
   if (values["sync-every"] !== undefined) {
     syncEvery = parseDuration(values["sync-every"]);
     if (syncEvery === null || syncEvery < LOCAL.minSyncEveryMs) throw new UsageError(`--sync-every must be a duration of at least ${LOCAL.minSyncEveryMs / 60_000}m, like 5m`);
     if (!deployment) throw new UsageError(`--sync-every needs --deployment (or ${ENV.deployment}).`);
-    if (!(await app.credential())) throw new UsageError(`--sync-every needs a sign-in (${cmd("login")}) or an ingestion key (--key afk_... or ${ENV.ingestionKey}).`);
+    if (!(await app.credential())) throw new UsageError(`--sync-every needs an ingestion key (${cmd("key save")} or ${ENV.ingestionKey}) or a sign-in (${cmd("login")}).`);
   } else if (values.key || values.api) {
     throw new UsageError("--key and --api work with --sync-every only");
   }
@@ -322,7 +440,7 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
   const px = new LocalProxy({
     listenHost: listen.host, listenPort: listen.port, target, defaults, observer: recorder, now: () => local.nowMs(),
     limits: { maxBodyBytes: LOCAL.parseMaxBodyBytes, tailBytes: LOCAL.parseTailBytes, maxLineBytes: LOCAL.parseMaxLineBytes }, log: say,
-    allowAnyHost: values["allow-lan"] === true,
+    allowedHosts, lanToken: lan?.token ?? null, trustTagHeaders: values["trust-tag-headers"] === true,
   });
   let addr: { host: string; port: number };
   try {
@@ -334,7 +452,9 @@ async function proxy(args: string[], deps: CliDeps, local: LocalDeps): Promise<n
   const host = addr.host.includes(":") ? `[${addr.host}]` : addr.host;
   deps.output.out([
     `Proxy listening on http://${host}:${addr.port}, forwarding to ${target}${runtime ? ` (${runtime})` : identified.reachable ? "" : " (not answering yet; requests get a 502 until it does)"}.`,
-    `Point your app at http://${host}:${addr.port}. If the proxy stops, point it back at ${target}.`,
+    `Point your app at http://${host}:${addr.port}, and list ${target} as its fallback: if this process stops, requests to it are refused. Keep it running with: ${cmd("local proxy install-service")}`,
+    ...(lan ? [lan.created ? `LAN token (shown once; kept in ${lan.where}): ${lan.token}` : `LAN token: the one from ${lan.where}.`] : []),
+    values["trust-tag-headers"] ? `Tags: from the ${TAG_HEADERS.serviceClass}, ${TAG_HEADERS.tenant} and ${TAG_HEADERS.priority} headers (--trust-tag-headers), else the flags.` : "Tags: --class, --tenant and --priority for every request on this port; tag headers are ignored (--trust-tag-headers reads them).",
     `Recording counts and timings only, per minute, in ${store.dir}. Prompts and responses are not stored or sent.`,
     deployment ? `Deployment: ${deployment}.${syncEvery ? ` Sending to ${app.config.apiBase} every ${values["sync-every"]}.` : ` Send with: ${cmd(`local sync --deployment ${deployment}`)}`}` : "See the numbers with: aispendbook local report",
     "Stop with Ctrl-C.",
@@ -413,7 +533,7 @@ async function forward(args: string[], deps: CliDeps, local: LocalDeps): Promise
   const hint = runtimeInfo(ENGINES[engine].runtime).metricsHint;
 
   if (values["dry-run"]) {
-    const r = await readSnapshot(local.http, url, local.nowMs);
+    const r = await readSnapshot(local.http, url, local.nowMs, engine);
     deps.output.out([
       r.problem ? `Read ${url}: ${r.problem}.${r.status === 404 && hint ? ` ${hint}` : ""}` : `Read ${url}: ${r.snapshot && "text" in r.snapshot && !hasEngineMetrics(r.snapshot.text, engine) ? `the text has no ${ENGINES[engine].prefix} metrics; check --engine and --url.` : "ok."}`,
       ...(r.snapshot ? ["Would send:", "", `POST ${endpoint}`, JSON.stringify({ snapshots: [r.snapshot] }, null, 2)] : []),
@@ -441,7 +561,7 @@ async function forward(args: string[], deps: CliDeps, local: LocalDeps): Promise
   deps.output.out([
     `Forwarding ${url} (${engine}) every ${everyMs / 1000}s to ${endpoint}.`,
     first.problem ? `The engine is not answering yet (${first.problem}); failed reads are sent so the minutes count as down.` : "",
-    "Sending the metrics text and the time it was read only. Stop with Ctrl-C.",
+    `Sending only the ${ENGINES[engine].prefix} metrics the server reads (model paths cut to file names) and the time each was read. Stop with Ctrl-C.`,
   ].filter(Boolean).join("\n"));
   void fwd.flush();
 

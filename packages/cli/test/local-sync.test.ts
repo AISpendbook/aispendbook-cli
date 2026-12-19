@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { runCli } from "../src/cli.js";
+import { machineId } from "../src/local/machine.js";
 import { MinuteRecorder, type RequestTags } from "../src/local/busy.js";
 import { buildSamples, selectForDeployment, toSample } from "../src/local/sync.js";
 import type { LocalHeartbeat } from "../src/local/store.js";
@@ -86,7 +87,7 @@ describe("local sync", () => {
       ["/api/v1/ingest/capacity", "afk_test", "https://api.example.test"],
       ["/api/v1/ingest/capacity/heartbeat", "afk_test", "https://api.example.test"],
     ]);
-    expect(poster.calls[1]!.body).toEqual({ deployment_id: "dep_1", at: "2026-12-18T11:03:01Z", agent_version: "9.9.9", runtime: "ollama", models_loaded: ["gemma3"] });
+    expect(poster.calls[1]!.body).toEqual({ deployment_id: "dep_1", at: "2026-12-18T11:03:01Z", agent_version: "9.9.9", runtime: "ollama", models_loaded: ["gemma3"], machine: machineId(local.memory.install, "dep_1") });
     expect(out.join("\n")).toMatch(/Written: 4\./);
     expect(local.memory.state.lastMinute["https://api.example.test|dep_1"]).toBe("2026-12-18T11:03:00Z");
 

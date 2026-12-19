@@ -4,7 +4,9 @@ Free tools for developers who use AI coding assistants:
 
 - **`aispendbook`** (`packages/cli`): reads the local logs of Claude Code, OpenAI Codex CLI and
   Gemini CLI and reports tokens and API-equivalent cost; compares your sessions before and after a
-  change; audits prompt caching; and runs as a local MCP server.
+  change; audits prompt caching; and runs as a local MCP server. `aispendbook local` reads model servers
+  on your own machine (Ollama, llama.cpp, vLLM, SGLang, LM Studio, MLX): busy time, tokens, concurrency
+  and uptime per minute, with no prompts or responses read or sent.
 - **AI Spendbook savings skill** (`packages/savings-skill`): a Claude Code skill with working habits
   that cut the tokens a session sends and generates without lowering the quality of the result.
 
@@ -17,7 +19,12 @@ npx -y @aispendbook/cli report                 # tokens and API-equivalent cost,
 npx -y @aispendbook/cli skill install          # install the savings skill for Claude Code
 npx -y @aispendbook/cli report --compare       # later: before and after the install
 npx -y @aispendbook/cli cache-audit            # repeated prompt prefixes and cache reads
+npx -y @aispendbook/cli local                  # model servers on this machine and what they serve
+npx -y @aispendbook/cli local report           # busy share, tokens and the busiest hour, no account needed
 ```
+
+`aispendbook local` is documented in [packages/cli/README.md](packages/cli/README.md), including the
+exact fields `local sync` sends (`local fields`) and `--dry-run`.
 
 `skill install` copies `packages/savings-skill/skill` to `~/.claude/skills/aispendbook-savings/`
 and records the install time in `~/.aispendbook/savings.json`. `skill uninstall` removes it. To

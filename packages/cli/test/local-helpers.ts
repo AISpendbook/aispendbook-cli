@@ -3,7 +3,7 @@ import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, 
 import type { AddressInfo } from "node:net";
 
 import { MinuteRecorder, type RequestObserver, type RequestTags } from "../src/local/busy.js";
-import { LocalProxy } from "../src/local/proxy.js";
+import { LocalProxy, type ProxyConfig } from "../src/local/proxy.js";
 
 export const LIMITS = { maxBodyBytes: 1024 * 1024, tailBytes: 8192, maxLineBytes: 64 * 1024 };
 export const NO_TAGS: RequestTags = { serviceClass: null, tenant: null, priority: null };
@@ -35,8 +35,8 @@ export async function deadPort(): Promise<number> {
   return s.port;
 }
 
-export async function startProxy(target: string, observer: RequestObserver = new MinuteRecorder({ target, deployment: null, source: "ollama_proxy" }), defaults: RequestTags = NO_TAGS, log: string[] = []) {
-  const px = new LocalProxy({ listenHost: "127.0.0.1", listenPort: 0, target, defaults, observer, now: () => Date.now(), limits: LIMITS, log: (l) => log.push(l) });
+export async function startProxy(target: string, observer: RequestObserver = new MinuteRecorder({ target, deployment: null, source: "ollama_proxy" }), defaults: RequestTags = NO_TAGS, log: string[] = [], extra: Partial<ProxyConfig> = { trustTagHeaders: true }) {
+  const px = new LocalProxy({ listenHost: "127.0.0.1", listenPort: 0, target, defaults, observer, now: () => Date.now(), limits: LIMITS, log: (l) => log.push(l), ...extra });
   const a = await px.start();
   return { proxy: px, url: `http://127.0.0.1:${a.port}`, observer, log };
 }

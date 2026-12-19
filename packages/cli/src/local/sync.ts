@@ -7,12 +7,30 @@
  * sync can always be run again; each run resends LOCAL.syncOverlapMinutes before the last minute sent.
  * Minutes the proxy was running but nothing was requested are sent as idle samples (state from the
  * proxy's check of the server), so the server can tell an idle machine from a silent one.
+ *
+ * Every sample and heartbeat carries this machine's id (./machine.ts), so the machines of one deployment
+ * add up on the server. A minute and class in which some request came back without token counts (a
+ * streamed OpenAI-compatible response without stream_options.include_usage) says so with
+ * not_reported: ["input_tokens", "output_tokens"], so the planner reads its token figures as unknown.
+ *
+ * --to-file writes the same samples, plus the heartbeats (the last one in each minute), to a file for a
+ * site with no outbound connection, in the format below, for an admin to import in the workspace:
+ *
+ *   {"format": "aispendbook.capacity.v1", "created_at": "<ISO 8601 UTC>", "deployment_id": "<id>",
+ *    "samples": [CapacitySample, ...], "heartbeats": [Heartbeat, ...], "sha256": "<hex>"}
+ *
+ * sha256 is the lowercase hex SHA-256 of the UTF-8 canonical JSON of the object without the sha256
+ * field: keys sorted at every level, no spaces (separators "," and ":"), non-ASCII characters as they
+ * are (Python: json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)).
  */
+import { createHash } from "node:crypto";
+
 import { DEFAULTS, LOCAL } from "../config.js";
 import type { ComparisonPoster, PostResult } from "../sync.js";
 import { classRows, heartbeatMinutes, mergeClassMinutes, type MergedClassMinute } from "./aggregate.js";
 import { MINUTE_MS, type MinuteRow } from "./busy.js";
-import { CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, safeModelName, SAMPLE_LIMITS as L, type CapacitySample, type Heartbeat, type SampleState } from "./contract.js";
+import { CAPACITY_SAMPLE_FIELDS, HEARTBEAT_FIELDS, safeModelName, SAMPLE_LIMITS as L, UNKNOWN_TOKENS, type CapacitySample, type Heartbeat, type SampleState } from "./contract.js";
+import { machineId } from "./machine.js";
 import { retentionStart, type LocalHeartbeat, type LocalStore } from "./store.js";
 
 const RANK: Record<SampleState, number> = { up: 0, degraded: 1, down: 2 };
@@ -50,7 +68,7 @@ function pick<T extends object>(v: T, fields: readonly string[]): T {
 const cap = (v: number, max: number) => Math.min(max, Math.max(0, Math.round(v)));
 const capOrNull = (v: number | null, max: number) => (v === null ? null : cap(v, max));
 
-export function toSample(deployment: string, c: MergedClassMinute, beat: { up: number; down: number } | undefined): CapacitySample {
+export function toSample(deployment: string, c: MergedClassMinute, beat: { up: number; down: number } | undefined, machine: string | null = null): CapacitySample {
   const tenantKeys = Object.keys(c.tenants);
   return pick<CapacitySample>({
     deployment_id: deployment,
@@ -74,15 +92,17 @@ export function toSample(deployment: string, c: MergedClassMinute, beat: { up: n
     service_class: c.service_class,
     tenant: tenantKeys.length === 1 && tenantKeys[0] !== "" ? tenantKeys[0]! : null,
     priority: only(c.priorities),
+    not_reported: c.without_counts > 0 ? [...UNKNOWN_TOKENS] : [],
+    machine,
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
-function idleSample(deployment: string, minute: string, source: CapacitySample["source"], beat: { up: number; down: number }): CapacitySample {
+function idleSample(deployment: string, minute: string, source: CapacitySample["source"], beat: { up: number; down: number }, machine: string | null): CapacitySample {
   return pick<CapacitySample>({
     deployment_id: deployment, minute: wireTime(minute), source, state: stateOf(null, beat), busy_seconds: 0, requests: 0,
     failed_requests: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, max_concurrency: 0, queue_depth_max: null,
     kv_cache_usage_max: null, ttft_p50_ms: null, ttft_p90_ms: null, tpot_p90_ms: null, model_load_seconds: 0, model: null,
-    service_class: null, tenant: null, priority: null,
+    service_class: null, tenant: null, priority: null, not_reported: [], machine,
   }, CAPACITY_SAMPLE_FIELDS);
 }
 
@@ -117,7 +137,7 @@ export function selectForDeployment(rows: MinuteRow[], beats: LocalHeartbeat[], 
  * time, and one idle sample per other minute the proxy was running. Minutes not yet written to disk by
  * the proxy (the current one and LOCAL.flushIntervalMs after it) are left for the next sync.
  */
-export function buildSamples(sel: Selection, deployment: string, sinceMs: number, nowMs: number): CapacitySample[] {
+export function buildSamples(sel: Selection, deployment: string, sinceMs: number, nowMs: number, machine: string | null = null): CapacitySample[] {
   const cutoff = Math.floor((nowMs - 2 * LOCAL.flushIntervalMs) / MINUTE_MS) * MINUTE_MS;
   const inWindow = (iso: string) => {
     const t = Date.parse(iso);
@@ -126,24 +146,65 @@ export function buildSamples(sel: Selection, deployment: string, sinceMs: number
   const merged = mergeClassMinutes(classRows(sel.rows)).filter((c) => inWindow(c.minute));
   const hb = heartbeatMinutes(sel.beats);
   const withRows = new Set(merged.map((c) => c.minute));
-  const samples = merged.map((c) => toSample(deployment, c, hb.get(c.minute)));
+  const samples = merged.map((c) => toSample(deployment, c, hb.get(c.minute), machine));
   const sourceOf = (minute: string) => sel.beats.find((b) => b.at.startsWith(minute.slice(0, 16)))?.source ?? "local_agent";
   for (const [minute, beat] of hb) {
     if (withRows.has(minute) || !inWindow(minute)) continue;
-    samples.push(idleSample(deployment, minute, sourceOf(minute), beat));
+    samples.push(idleSample(deployment, minute, sourceOf(minute), beat, machine));
   }
   return samples.sort((a, z) => a.minute.localeCompare(z.minute) || (a.service_class ?? "").localeCompare(z.service_class ?? ""));
 }
 
-/** The latest heartbeat of the selection, as sent. */
-export function buildHeartbeat(sel: Selection, deployment: string, version: string): Heartbeat | null {
-  const last = [...sel.beats].sort((a, z) => a.at.localeCompare(z.at)).at(-1);
-  if (!last) return null;
+function heartbeatOf(b: LocalHeartbeat, deployment: string, version: string, machine: string | null): Heartbeat {
   return pick<Heartbeat>({
-    deployment_id: deployment, at: wireTime(new Date(last.at).toISOString()), agent_version: version.slice(0, 64),
-    runtime: last.runtime?.slice(0, 64) ?? null,
-    models_loaded: last.models_loaded.map(safeModelName).filter((m): m is string => m !== null).slice(0, 50),
+    deployment_id: deployment, at: wireTime(new Date(b.at).toISOString()), agent_version: version.slice(0, 64),
+    runtime: b.runtime?.slice(0, 64) ?? null,
+    models_loaded: b.models_loaded.map(safeModelName).filter((m): m is string => m !== null).slice(0, 50),
+    machine,
   }, HEARTBEAT_FIELDS);
+}
+
+/** The latest heartbeat of the selection, as sent. */
+export function buildHeartbeat(sel: Selection, deployment: string, version: string, machine: string | null = null): Heartbeat | null {
+  const last = [...sel.beats].sort((a, z) => a.at.localeCompare(z.at)).at(-1);
+  return last ? heartbeatOf(last, deployment, version, machine) : null;
+}
+
+/** The last heartbeat of every minute at or after `sinceMs` (a file import rebuilds which minutes were alive). */
+export function minuteHeartbeats(sel: Selection, deployment: string, version: string, machine: string | null, sinceMs: number): Heartbeat[] {
+  const last = new Map<string, LocalHeartbeat>();
+  for (const b of [...sel.beats].sort((a, z) => a.at.localeCompare(z.at))) {
+    const t = Date.parse(b.at);
+    if (Number.isNaN(t) || t < sinceMs) continue;
+    last.set(new Date(Math.floor(t / MINUTE_MS) * MINUTE_MS).toISOString(), b);
+  }
+  return [...last.values()].map((b) => heartbeatOf(b, deployment, version, machine));
+}
+
+/** JSON with keys sorted at every level and no spaces: what the export digest is computed over. */
+export function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
+export const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+export interface CapacityExport {
+  format: typeof LOCAL.exportFormat;
+  created_at: string;
+  deployment_id: string;
+  samples: CapacitySample[];
+  heartbeats: Heartbeat[];
+  sha256: string;
+}
+
+export function buildExport(deployment: string, samples: CapacitySample[], heartbeats: Heartbeat[], createdAtMs: number): CapacityExport {
+  const body = { format: LOCAL.exportFormat, created_at: wireTime(new Date(createdAtMs).toISOString()), deployment_id: deployment, samples, heartbeats };
+  return { ...body, sha256: sha256Hex(canonicalJson(body)) };
 }
 
 export interface PlannedRequest {
@@ -154,6 +215,11 @@ export interface PlannedRequest {
 
 export interface LocalSyncOutcome {
   deployment: string;
+  /** --to-file: the file written (nothing is sent). */
+  toFile: string | null;
+  /** Minutes older than the workspace accepts were left out (sync more often, or use --to-file). */
+  olderLeftOut: boolean;
+  sha256: string | null;
   endpoint: string;
   heartbeatEndpoint: string;
   dryRun: boolean;
@@ -180,6 +246,8 @@ export interface LocalSyncOptions {
   store: LocalStore;
   poster: ComparisonPoster;
   sleep: (ms: number) => Promise<void>;
+  /** --to-file: write the export here instead of sending (the writer creates it 0600 and refuses to overwrite). */
+  toFile?: { path: string; write(path: string, text: string): Promise<void> };
 }
 
 const stateKey = (api: string, deployment: string) => `${api}|${deployment}`;
@@ -213,13 +281,17 @@ export async function postWithRetry(o: PostTarget, path: string, body: unknown):
 
 export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcome> {
   const state = await o.store.loadSyncState();
-  const key = stateKey(o.apiBase, o.deployment);
+  const key = o.toFile ? `${LOCAL.exportStatePrefix}${o.deployment}` : stateKey(o.apiBase, o.deployment);
   const last = state.lastMinute[key];
   const floor = retentionStart(o.nowMs);
-  const sinceMs = Math.max(floor, o.sinceMs ?? (last && !Number.isNaN(Date.parse(last)) ? Date.parse(last) - LOCAL.syncOverlapMinutes * MINUTE_MS : floor));
+  const wanted = Math.max(floor, o.sinceMs ?? (last && !Number.isNaN(Date.parse(last)) ? Date.parse(last) - LOCAL.syncOverlapMinutes * MINUTE_MS : floor));
+  // Sending: never older than the workspace accepts, or the whole request is refused and the sync is stuck.
+  const acceptedFrom = o.toFile ? floor : Math.ceil((o.nowMs - LOCAL.syncMaxAgeMs) / MINUTE_MS) * MINUTE_MS;
+  const sinceMs = Math.max(wanted, acceptedFrom);
   const sel = selectForDeployment(await o.store.readRows(sinceMs), await o.store.readHeartbeats(sinceMs), o.deployment, o.target);
-  const samples = buildSamples(sel, o.deployment, sinceMs, o.nowMs);
-  const heartbeat = buildHeartbeat(sel, o.deployment, o.version);
+  const machine = machineId(await o.store.installId(), o.deployment);
+  const samples = buildSamples(sel, o.deployment, sinceMs, o.nowMs, machine);
+  const heartbeat = buildHeartbeat(sel, o.deployment, o.version, machine);
   const endpoint = `${o.apiBase}${LOCAL.capacityPath}`;
   const heartbeatEndpoint = `${o.apiBase}${LOCAL.heartbeatPath}`;
   const requests: PlannedRequest[] = [];
@@ -228,10 +300,27 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
   }
   if (heartbeat) requests.push({ method: "POST", url: heartbeatEndpoint, body: heartbeat });
   const outcome: LocalSyncOutcome = {
-    deployment: o.deployment, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
+    deployment: o.deployment, toFile: null, olderLeftOut: false, sha256: null, endpoint, heartbeatEndpoint, dryRun: o.dryRun, targets: sel.targets, samples: samples.length,
     firstMinute: samples[0]?.minute ?? null, lastMinute: samples.at(-1)?.minute ?? null, requests, written: null, heartbeat,
     heartbeatSent: false, error: null,
   };
+  if (!o.toFile && wanted < acceptedFrom) {
+    const older = selectForDeployment(await o.store.readRows(wanted), await o.store.readHeartbeats(wanted), o.deployment, o.target);
+    outcome.olderLeftOut = older.rows.some((r) => Date.parse(r.minute) < acceptedFrom) || older.beats.some((b) => Date.parse(b.at) < acceptedFrom);
+  }
+  if (o.toFile) {
+    const exp = buildExport(o.deployment, samples, minuteHeartbeats(sel, o.deployment, o.version, machine, sinceMs), o.nowMs);
+    outcome.toFile = o.toFile.path;
+    outcome.sha256 = exp.sha256;
+    outcome.requests = [];
+    if (o.dryRun) return outcome;
+    await o.toFile.write(o.toFile.path, `${JSON.stringify(exp)}\n`);
+    if (outcome.lastMinute) {
+      state.lastMinute[key] = outcome.lastMinute;
+      await o.store.saveSyncState(state);
+    }
+    return outcome;
+  }
   if (o.dryRun) return outcome;
   if (!o.token) throw new Error("no credential");
   let written = 0;
@@ -264,6 +353,11 @@ export async function runLocalSync(o: LocalSyncOptions): Promise<LocalSyncOutcom
 export function formatLocalSync(o: LocalSyncOutcome): string {
   const out: string[] = [];
   const range = o.firstMinute ? ` (minutes ${o.firstMinute} to ${o.lastMinute})` : "";
+  if (o.toFile) {
+    out.push(`${o.dryRun ? "Would write" : "Wrote"} ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} to ${o.toFile}${o.dryRun ? "" : " (readable by you only)"}. Nothing was sent.`);
+    out.push(`SHA-256 of the canonical content: ${o.sha256}. An admin imports the file in the workspace, which checks this digest.`);
+    return out.join("\n");
+  }
   if (o.dryRun) {
     out.push(`Would send ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} in ${o.requests.filter((r) => r.url === o.endpoint).length} request(s)${o.heartbeat ? ", then a heartbeat" : ""}. Exact payloads:`);
     for (const r of o.requests) out.push("", `${r.method} ${r.url}`, JSON.stringify(r.body, null, 2));
@@ -271,6 +365,7 @@ export function formatLocalSync(o: LocalSyncOutcome): string {
     return out.join("\n");
   }
   out.push(`Sent ${o.samples} capacity sample(s) for deployment ${o.deployment}${range} to ${o.endpoint}.`);
+  if (o.olderLeftOut) out.push("Minutes older than the workspace accepts (3 days) were not sent: sync more often, or export them with --to-file for an admin import.");
   if (o.written !== null) out.push(`Written: ${o.written}.`);
   if (o.heartbeat) out.push(o.heartbeatSent ? `Heartbeat sent (last seen ${o.heartbeat.at}${o.heartbeat.runtime ? `, ${o.heartbeat.runtime}` : ""}, ${o.heartbeat.models_loaded.length} model(s) loaded).` : "Heartbeat not sent.");
   else out.push("No heartbeat recorded yet: run the proxy (aispendbook local proxy) on this machine.");

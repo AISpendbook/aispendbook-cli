@@ -119,3 +119,15 @@ describe("local store on disk", () => {
     expect(await store.loadSyncState()).toEqual({ lastMinute: { a: "b" } });
   });
 });
+
+describe("prompt processing time", () => {
+  it("adds Ollama prompt_eval_duration and the prompt tokens it covered", () => {
+    const r = new MinuteRecorder({ target: T, deployment: null, source: "ollama_proxy" });
+    r.start(1, tg(null), at("10:15:00"));
+    r.end(1, { ...ok(400, 10), counts: { ...ok(400, 10).counts, prefillMs: 500 } }, at("10:15:02"));
+    r.start(2, tg(null), at("10:16:00"));
+    r.end(2, ok(100, 10), at("10:16:02")); // no prompt_eval_duration (another API): not counted
+    const s = buildLocalReport(r.drain(NOW, true), [], { sinceMs: at("10:00:00"), nowMs: NOW, by: "hour" }).servers[0]!;
+    expect([s.prefill_seconds, s.prefill_tokens]).toEqual([0.5, 400]);
+  });
+});

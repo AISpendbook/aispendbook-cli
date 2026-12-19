@@ -115,3 +115,8 @@ export interface Output {
   /** One status line rewritten in place (terminals only); "" clears it. Absent: no progress shown. */
   progress?(text: string): void;
 }
+
+/** Runs a program with arguments (never through a shell). null when it could not be started (not installed). */
+export interface CommandRunner {
+  run(cmd: string, args: string[], o?: { input?: string; timeoutMs?: number }): Promise<{ code: number; stdout: string; stderr: string } | null>;
+}

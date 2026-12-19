@@ -6,7 +6,8 @@ import { parseArgs } from "node:util";
 import { join } from "node:path";
 
 import { App, formatSentRows, UsageError, type AppDeps, type SyncOutcome, type SyncProgress } from "./app.js";
-import { AuthService, FileAuthStore } from "./auth.js";
+import { AuthService } from "./auth.js";
+import { SECRET_ACCOUNTS } from "./secrets.js";
 import { auditCaching, formatAudit } from "./cache-audit.js";
 import { compareUsage, formatComparison, toSavingsSummary, type ComparePeriods } from "./compare.js";
 import { formatCoverage } from "./coverage.js";
@@ -20,6 +21,7 @@ import type { ComparisonPoster } from "./sync.js";
 import { TOOLS, type Output, type ToolId } from "./types.js";
 import { cmd, INSTALLED_COMMAND } from "./command.js";
 import { nodeLocalDeps, runLocal, type LocalDeps } from "./local/command.js";
+import { runRateCard } from "./ratecard.js";
 
 export interface CliDeps extends AppDeps {
   poster: ComparisonPoster;
@@ -53,6 +55,7 @@ Usage:
   aispendbook doctor [--since ${DEFAULTS.doctorSince}] [--json]    Which tools were found and what was counted
   aispendbook import FILE [--json]       Add an official usage export (format detected from the file)
   aispendbook login [--api URL] | logout | whoami
+  aispendbook key save < key.txt | key clear | key status   An ingestion key in the OS keychain
   aispendbook sync   [--since 30d|YYYY-MM-DD] [--source ...] [--project-names hashed|plain] [--dry-run]
                      [--key afk_...] [--api URL]
   aispendbook report --compare [--split YYYY-MM-DD|ISO time | --marker NAME | --before A..B --after C..D]
@@ -65,6 +68,8 @@ Usage:
   aispendbook local [status|proxy|report|sync|check|fields|forward]   Local model servers (Ollama, llama.cpp,
                      vLLM, SGLang, LM Studio): what runs, how busy, tokens served; forward sends an engine's
                      /metrics to its workspace connection. aispendbook local --help for details.
+  aispendbook rate-card push --gateway litellm|langfuse --url URL --rate-card ID ...   Write a rate card price to a
+                     gateway on your network (dry run first). aispendbook rate-card --help for details.
   aispendbook --help | --version
 
 Local logs read (real token counts recorded by each tool): Claude Code (~/.claude/projects, or
@@ -80,8 +85,13 @@ report  Reads local logs and imports only and never uploads. --since defaults to
 import  Cursor usage CSV, GitHub AI usage report CSV, Anthropic usage report JSON (Admin API) and OpenAI
         completions usage JSON. Records are labelled with their source and kept in the state directory;
         importing the same export again adds nothing.
-login   Signs in through your browser (OAuth with PKCE, redirect to 127.0.0.1) and keeps the token in
-        auth.json in $${ENV.home} (default ~/${DEFAULTS.stateDirName}), readable by you only. logout revokes and removes it.
+login   Signs in through your browser (OAuth with PKCE, redirect to 127.0.0.1) and keeps the token in the OS
+        keychain (macOS keychain, or secret-tool on Linux), else in auth.json in $${ENV.home} (default
+        ~/${DEFAULTS.stateDirName}), readable by you only, and says which. logout revokes and removes it.
+key     Saves an ingestion key in the OS keychain (else a 0600 file, and says so), read from stdin or
+        $${ENV.ingestionKey}, never from the command line. Commands use it when no --key or $${ENV.ingestionKey}
+        is given. On a machine that only sends capacity samples, save a key scoped to that deployment
+        (Settings, API keys, Capacity agent): one key per machine.
 sync    Sends counts only (no prompts, code or messages) to the signed-in workspace ({api}${DEFAULTS.ingestPath}),
         one record per request with a stable id, so running it again never counts twice. Prints what was sent
         per day, tool and model. Values are estimates from local logs at list prices, not billed amounts.
@@ -350,7 +360,7 @@ async function login(args: string[], deps: CliDeps): Promise<number> {
   const app = new App(deps, { api: values.api });
   const auth = new AuthService({
     server: deps.authServer, receiver: deps.receiver, opener: deps.opener,
-    store: new FileAuthStore(deps.fs, app.config.stateDir), clock: deps.clock, say: (t) => deps.output.err(t),
+    store: app.authStore, clock: deps.clock, say: (t) => deps.output.err(t),
   });
   const a = await auth.login(app.config.apiBase, DEFAULTS.loginTimeoutMs);
   let who = "";
@@ -360,9 +370,57 @@ async function login(args: string[], deps: CliDeps): Promise<number> {
   } catch {
     who = "";
   }
-  deps.output.out(`Signed in${who} (${a.scope}). The token is saved in ${new FileAuthStore(deps.fs, app.config.stateDir).path}, readable by you only. Send usage with: ${cmd("sync")}`);
+  deps.output.out(`Signed in${who} (${a.scope}). The token is saved in ${app.authStore.path}. Send usage with: ${cmd("sync")}`);
   return 0;
 }
+
+/** Reads all of a piped stdin, up to `max` characters. */
+async function readStdin(stdin: NodeJS.ReadableStream, max: number): Promise<string> {
+  let out = "";
+  for await (const chunk of stdin) {
+    out += typeof chunk === "string" ? chunk : (chunk as Buffer).toString("utf8");
+    if (out.length > max) throw new UsageError("The input is too long to be an ingestion key.");
+  }
+  return out;
+}
+
+const KEY_MAX_CHARS = 400;
+const KEY_PATTERN = /^afk_[A-Za-z0-9]{1,64}_[A-Za-z0-9_-]{1,256}$/;
+
+/** `aispendbook key save|clear|status`: an ingestion key kept in the OS keychain, never on the command line. */
+async function key(args: string[], deps: CliDeps): Promise<number> {
+  const { positionals } = parseArgs({ args, strict: true, allowPositionals: true, options: {} });
+  const app = new App(deps);
+  const secrets = await app.secrets();
+  switch (positionals[0]) {
+    case "save": {
+      const fromEnv = deps.env[ENV.ingestionKey]?.trim();
+      const value = fromEnv || (deps.interactive ? "" : (await readStdin(deps.stdin, KEY_MAX_CHARS)).trim());
+      if (!value) {
+        throw new UsageError(`Pipe the key in, so it never appears on a command line or in shell history: ${cmd("key save")} < key.txt (or set ${ENV.ingestionKey} for this one command).`);
+      }
+      if (!KEY_PATTERN.test(value)) throw new UsageError("That is not an ingestion key (afk_...).");
+      await secrets.set(SECRET_ACCOUNTS.ingestionKey, value);
+      deps.output.out(`Ingestion key saved in ${secrets.lastWhere}.${secrets.keychain ? "" : " No OS keychain was found, so it is in a file readable by you only."} ${cmd("local sync")}, ${cmd("local forward")} and ${cmd("sync")} use it when no --key or ${ENV.ingestionKey} is given.`);
+      return 0;
+    }
+    case "clear": {
+      const removed = await secrets.delete(SECRET_ACCOUNTS.ingestionKey);
+      deps.output.out(removed ? "Saved ingestion key removed." : "No ingestion key was saved.");
+      return 0;
+    }
+    case "status": {
+      const saved = await secrets.get(SECRET_ACCOUNTS.ingestionKey);
+      deps.output.out(saved ? `An ingestion key (${saved.slice(0, saved.lastIndexOf("_"))}_...) is saved in ${secrets.where}.` : `No ingestion key is saved. Secrets go to ${secrets.where}.`);
+      return 0;
+    }
+    default:
+      throw new UsageError(`Use: ${cmd("key save")} < key.txt | ${cmd("key clear")} | ${cmd("key status")}`);
+  }
+}
+
+/** --key on the command line shows in `ps` and shell history. */
+export const KEY_FLAG_WARNING = `WARNING: --key puts the key in your shell history and in the process list (ps) on this machine. Use ${ENV.ingestionKey}, or save it once in the OS keychain with: aispendbook key save < key.txt`;
 
 async function logout(args: string[], deps: CliDeps): Promise<number> {
   const { values } = parseArgs({ args, strict: true, allowPositionals: false, options: { api: { type: "string" } } });
@@ -448,8 +506,9 @@ export function help(): string {
 
 export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
   const [command, ...rest] = argv;
+  if (argv.some((a) => a === "--key" || a.startsWith("--key="))) deps.output.err(KEY_FLAG_WARNING);
   try {
-    if (rest.includes("--help") && command !== undefined && !["skill", "marker", "local"].includes(command)) {
+    if (rest.includes("--help") && command !== undefined && !["skill", "marker", "local", "rate-card"].includes(command)) {
       deps.output.out(help());
       return 0;
     }
@@ -491,6 +550,10 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         return await mcp(deps);
       case "local":
         return await runLocal(rest, deps, deps.local ?? nodeLocalDeps());
+      case "key":
+        return await key(rest, deps);
+      case "rate-card":
+        return await runRateCard(rest, deps);
       default:
         throw new UsageError(`Unknown command "${command}". Run aispendbook --help.`);
     }

@@ -4,7 +4,7 @@
  */
 import { isAbsolute, join } from "node:path";
 
-import { AuthService, type AuthorizationServer, type BrowserOpener, type CallbackReceiver, FileAuthStore } from "./auth.js";
+import { AuthService, type AuthorizationServer, type BrowserOpener, type CallbackReceiver, FileAuthStore, SecretAuthStore } from "./auth.js";
 import { DEFAULTS, ENV, loadConfig, type CliConfig, type Env } from "./config.js";
 import { buildCoverage, PathNoTokenToolDetector, type Coverage } from "./coverage.js";
 import { detectFormat, FileImportStore, ImportedSource, IMPORT_FORMATS, type ImportStore } from "./imports.js";
@@ -18,7 +18,8 @@ import { GeminiSource } from "./sources/gemini.js";
 import { GooseSource } from "./sources/goose.js";
 import { OpencodeSource } from "./sources/opencode.js";
 import { SyncStateStore, toIngestEvent, type IngestEvent, type Uploader, type UploadResult } from "./sync.js";
-import { IMPORT_TOOLS, type Clock, type FileSystem, type LogSource, type SqliteReader, type ToolId, type UsageEvent } from "./types.js";
+import { IMPORT_TOOLS, type Clock, type CommandRunner, type FileSystem, type LogSource, type SqliteReader, type ToolId, type UsageEvent } from "./types.js";
+import { SECRET_ACCOUNTS, secretStore, type KeychainOrFile } from "./secrets.js";
 import { coverageBody, type Identity, type WorkspaceApi } from "./workspace.js";
 import { cmd } from "./command.js";
 
@@ -35,6 +36,10 @@ export interface AppDeps {
   opener: BrowserOpener;
   prices: PriceBook;
   version: string;
+  /** Runs `security` (macOS) or `secret-tool` (Linux) for the OS keychain; without it secrets go to 0600 files. */
+  runner?: CommandRunner;
+  /** process.platform; "test" when absent. */
+  platform?: string;
 }
 
 export class UsageError extends Error {}
@@ -113,15 +118,24 @@ export class App {
   readonly config: CliConfig;
   readonly imports: ImportStore;
   readonly auth: AuthService;
+  readonly authStore: SecretAuthStore;
+  private secretsP: Promise<KeychainOrFile> | null = null;
 
   constructor(readonly deps: AppDeps, flags: { api?: string; key?: string } = {}) {
     this.config = loadConfig(deps.env, deps.home, flags);
     checkApiBase(this.config.apiBase);
     this.imports = new FileImportStore(deps.fs, join(this.config.stateDir, DEFAULTS.importsDirName));
+    this.authStore = new SecretAuthStore(() => this.secrets(), new FileAuthStore(deps.fs, this.config.stateDir));
     this.auth = new AuthService({
       server: deps.authServer, receiver: deps.receiver, opener: deps.opener,
-      store: new FileAuthStore(deps.fs, this.config.stateDir), clock: deps.clock, say: () => undefined,
+      store: this.authStore, clock: deps.clock, say: () => undefined,
     });
+  }
+
+  /** The OS keychain, else 0600 files in the state directory (./secrets.ts). */
+  secrets(): Promise<KeychainOrFile> {
+    this.secretsP ??= secretStore(this.deps.platform ?? "test", this.deps.runner, this.deps.fs, this.config.stateDir);
+    return this.secretsP;
   }
 
   sources(filter: ToolId[] | null = null): LogSource[] {
@@ -170,9 +184,12 @@ export class App {
     return { format: format.id, label: format.label, tool: format.tool, parsed: p.events.length, ...r, rowsSkipped: p.rowsSkipped, notes: p.notes };
   }
 
-  /** The credential sync uses: --key or the ingestion key variable, else the signed-in token. */
+  /** The credential sync uses: --key or the ingestion key variable, else a key saved with `aispendbook key save`
+   * (OS keychain), else the signed-in token. */
   async credential(): Promise<{ kind: "oauth" | "ingestion_key"; token: string } | null> {
     if (this.config.ingestionKey) return { kind: "ingestion_key", token: this.config.ingestionKey };
+    const saved = await (await this.secrets()).get(SECRET_ACCOUNTS.ingestionKey);
+    if (saved) return { kind: "ingestion_key", token: saved };
     const token = await this.auth.accessToken(this.config.apiBase);
     return token ? { kind: "oauth", token } : null;
   }

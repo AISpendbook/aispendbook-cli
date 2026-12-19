@@ -1,6 +1,8 @@
 /**
  * `aispendbook local forward`: reads an inference engine's Prometheus `/metrics` on this machine every
- * --every and posts the text, unchanged, to the engine metrics connection in the workspace:
+ * --every and posts the sample lines the server reads (./engine-metrics.ts: only the listed metric
+ * families, label values that look like file paths cut to the file name, no comment lines) to the engine
+ * metrics connection in the workspace:
  *
  *   POST {api}/api/v1/ingest/push/{connection_id}
  *   Authorization: Bearer <ingestion key or signed-in admin token>
@@ -15,8 +17,9 @@
  * on network errors, timeouts, 429 and 5xx. The server skips a snapshot it already has, so a resend
  * never counts twice.
  *
- * Nothing but the metrics text and the times it was read is sent. The engines' metrics hold counts,
- * timings and model names, never prompt or response text.
+ * Nothing but those lines and the times they were read is sent: counts, timings, and the labels of the
+ * listed metrics (model name, engine index, finish reason, histogram bounds, parallel ranks). Never
+ * prompt or response text, and no other metric family.
  *
  * Engines, metric prefixes, default ports and how to turn metrics on are in ./runtimes.ts, with each
  * project's documentation (vLLM https://docs.vllm.ai/en/latest/usage/metrics.html, SGLang
@@ -28,6 +31,7 @@
 import { LOCAL } from "../config.js";
 import type { ComparisonPoster } from "../sync.js";
 import type { LocalHttp } from "./detect.js";
+import { filterMetrics } from "./engine-metrics.js";
 import { runtimeInfo, type RuntimeId } from "./runtimes.js";
 import { postWithRetry } from "./sync.js";
 
@@ -72,16 +76,20 @@ export function hasEngineMetrics(text: string, engine: EngineId): boolean {
   return text.split("\n").some((l) => l.startsWith(p));
 }
 
-/** Reads /metrics once (GET only). */
-export async function readSnapshot(http: LocalHttp, url: string, nowMs: () => number): Promise<ReadResult> {
-  const r = await http.get(url, { timeoutMs: LOCAL.forwardReadTimeoutMs, maxBytes: LOCAL.forwardMaxSnapshotBytes, headers: { accept: LOCAL.metricsAccept } });
+/** Reads /metrics once (GET only) and keeps only what is sent (./engine-metrics.ts filterMetrics). */
+export async function readSnapshot(http: LocalHttp, url: string, nowMs: () => number, engine: EngineId): Promise<ReadResult> {
+  const r = await http.get(url, { timeoutMs: LOCAL.forwardReadTimeoutMs, maxBytes: LOCAL.forwardMaxReadBytes, headers: { accept: LOCAL.metricsAccept } });
   const at = new Date(nowMs()).toISOString();
   if (!r) return { snapshot: { at, up: false }, problem: "no answer", status: null };
   if (r.status !== 200) return { snapshot: { at, up: false }, problem: `HTTP ${r.status}`, status: r.status };
-  if (r.truncated || Buffer.byteLength(r.body, "utf8") > LOCAL.forwardMaxSnapshotBytes) {
-    return { snapshot: null, problem: `the metrics text is over ${LOCAL.forwardMaxSnapshotBytes} bytes, the most the API accepts; not sent`, status: r.status };
+  if (r.truncated) {
+    return { snapshot: null, problem: `the metrics text is over ${LOCAL.forwardMaxReadBytes} bytes; not read`, status: r.status };
   }
-  return { snapshot: { at, text: r.body }, problem: null, status: 200 };
+  const kept = filterMetrics(r.body, engine).text;
+  if (Buffer.byteLength(kept, "utf8") > LOCAL.forwardMaxSnapshotBytes) {
+    return { snapshot: null, problem: `the engine metrics are over ${LOCAL.forwardMaxSnapshotBytes} bytes, the most the API accepts; not sent`, status: r.status };
+  }
+  return { snapshot: { at, text: kept }, problem: null, status: 200 };
 }
 
 const sizeOf = (s: Snapshot) => Buffer.byteLength(JSON.stringify(s), "utf8");
@@ -173,7 +181,7 @@ export class Forwarder {
 
   /** Read /metrics once and queue the snapshot. */
   async read(): Promise<ReadResult> {
-    const r = await readSnapshot(this.o.http, this.o.url, this.o.nowMs);
+    const r = await readSnapshot(this.o.http, this.o.url, this.o.nowMs, this.o.engine);
     this.stats.reads++;
     if (r.problem) {
       if (r.snapshot) this.stats.failedReads++;

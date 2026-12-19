@@ -7,19 +7,29 @@
  *   read by the proxy.
  * - Only token counts and timings are read from responses (./usage.ts), in memory, after each chunk
  *   has been forwarded. Prompt and response text is never stored, logged or sent anywhere.
- * - It fails open: a parsing or recording error never touches the proxied response. If the server is
- *   unreachable the client gets a 502 with a JSON error and the proxy keeps serving. If the proxy itself
- *   is stopped, point the app back at the server directly (for Ollama, http://127.0.0.1:11434).
- * - Per-request tags come from the X-Spendbook-Class, X-Spendbook-Tenant and X-Spendbook-Priority
- *   headers, falling back to the proxy's --class, --tenant and --priority. Every X-Spendbook-* header
- *   is removed before the request is forwarded.
+ * - Metering never breaks a response: a parsing or recording error never touches the proxied response.
+ *   If the server is unreachable the client gets a 502 with a JSON error and the proxy keeps serving.
+ *   The proxy itself is not fail-open: if its process stops, clients get "connection refused" until it
+ *   is back. Run it as a service that restarts it (`local proxy install-service`), and give clients the
+ *   server's own address as a fallback (for example LiteLLM fallbacks).
+ * - Per-request tags: by default the proxy's --class, --tenant and --priority apply to every request on
+ *   its port, so a client cannot claim another team's tenant or class. With --trust-tag-headers the
+ *   X-Spendbook-Class, X-Spendbook-Tenant and X-Spendbook-Priority headers set them per request (for a
+ *   gateway you trust in front of the proxy). Every X-Spendbook-* header is removed before the request is
+ *   forwarded, trusted or not.
+ * - With --allow-lan every request must carry the proxy's LAN token, as `Proxy-Authorization: Bearer
+ *   <token>` or `Authorization: Bearer <token>` (that header is then removed before forwarding), checked
+ *   in constant time; and the Host header must name loopback, one of this machine's addresses, or a name
+ *   given with --allow-host.
  * - Only inference requests (INFERENCE_PATHS, POST) are counted; model lists and other calls pass
  *   through without being recorded.
- * - DNS rebinding: unless started with --allow-lan, a request whose Host header is not a loopback name
- *   or address (localhost, 127.x.x.x, [::1]) is refused with 403, so a web page cannot reach the model
- *   server through the proxy by pointing its own domain at 127.0.0.1. The Origin header is forwarded
- *   unchanged, so the server's own origin checks (Ollama's OLLAMA_ORIGINS) still apply.
+ * - DNS rebinding: a request whose Host header is not a loopback name or address (localhost,
+ *   127.x.x.x, [::1]), or with --allow-lan one of the allowed hosts, is refused with 403, so a web page
+ *   cannot reach the model server through the proxy by pointing its own domain at this machine. The
+ *   Origin header is forwarded unchanged, so the server's own origin checks (Ollama's OLLAMA_ORIGINS)
+ *   still apply.
  */
+import { timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
@@ -68,8 +78,9 @@ export function validPriority(v: string | number | null | undefined): number | n
   return Number.isInteger(n) && n >= LOCAL.priorityMin && n <= LOCAL.priorityMax ? n : null;
 }
 
-/** Tags from the request headers, else the proxy's defaults. An invalid header value is ignored. */
-export function tagsFrom(h: IncomingHttpHeaders, defaults: RequestTags): RequestTags {
+/** The proxy's defaults; with `trustHeaders`, tags from the request headers first (an invalid value is ignored). */
+export function tagsFrom(h: IncomingHttpHeaders, defaults: RequestTags, trustHeaders = false): RequestTags {
+  if (!trustHeaders) return { ...defaults };
   return {
     serviceClass: validClass(header(h, TAG_HEADERS.serviceClass)) ?? defaults.serviceClass,
     tenant: validLabel(header(h, TAG_HEADERS.tenant), LOCAL.maxLabelChars) ?? defaults.tenant,
@@ -88,12 +99,27 @@ function filtered(h: IncomingHttpHeaders): OutgoingHttpHeaders {
   return out;
 }
 
-/** Request headers as forwarded: hop-by-hop and every X-Spendbook-* header removed, Host set to the server. */
-export function forwardHeaders(h: IncomingHttpHeaders, target: URL): OutgoingHttpHeaders {
+/** Request headers as forwarded: hop-by-hop and every X-Spendbook-* header removed, Host set to the server, and
+ * Authorization removed when it carried the proxy's LAN token. */
+export function forwardHeaders(h: IncomingHttpHeaders, target: URL, dropAuthorization = false): OutgoingHttpHeaders {
   const out = filtered(h);
-  for (const k of Object.keys(out)) if (k.toLowerCase().startsWith(TAG_PREFIX)) delete out[k];
+  for (const k of Object.keys(out)) {
+    if (k.toLowerCase().startsWith(TAG_PREFIX) || (dropAuthorization && k.toLowerCase() === "authorization")) delete out[k];
+  }
   out.host = target.host;
   return out;
+}
+
+/** Which header carried the LAN token, or null when neither did. Constant time per comparison. */
+export function lanTokenIn(h: IncomingHttpHeaders, token: string): "proxy-authorization" | "authorization" | null {
+  const want = Buffer.from(`bearer ${token}`, "utf8");
+  for (const name of ["proxy-authorization", "authorization"] as const) {
+    const v = header(h, name);
+    if (v === null) continue;
+    const got = Buffer.from(v.replace(/^bearer\s+/i, "bearer "), "utf8");
+    if (got.length === want.length && timingSafeEqual(got, want)) return name;
+  }
+  return null;
 }
 
 export function isInference(method: string | undefined, url: string | undefined): boolean {
@@ -118,8 +144,12 @@ export interface ProxyConfig {
   limits: MeterLimits;
   /** One line for the operator (stderr). Never given request or response content. */
   log: (line: string) => void;
-  /** --allow-lan: accept any Host header (the proxy is reachable from the network anyway). */
-  allowAnyHost?: boolean;
+  /** --allow-lan: Host names accepted besides loopback (this machine's addresses and --allow-host), lowercase. */
+  allowedHosts?: ReadonlySet<string>;
+  /** --allow-lan: the token every request must carry; null or absent on loopback only. */
+  lanToken?: string | null;
+  /** --trust-tag-headers: read X-Spendbook-* tags from requests; otherwise the defaults apply. */
+  trustTagHeaders?: boolean;
 }
 
 export class LocalProxy {
@@ -174,17 +204,22 @@ export class LocalProxy {
 
   private handle(req: IncomingMessage, res: ServerResponse): void {
     const { now, observer, limits } = this.cfg;
-    if (!this.cfg.allowAnyHost && !loopbackHostHeader(req.headers.host)) {
-      const body = JSON.stringify({ error: { message: "aispendbook local proxy: refused, the Host header is not a loopback address." } });
-      res.writeHead(403, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
-      res.end(body);
-      req.resume();
+    if (!loopbackHostHeader(req.headers.host) && !allowedHostHeader(req.headers.host, this.cfg.allowedHosts)) {
+      this.refuse(res, req, 403, "refused, the Host header is not an address of this machine.");
       return;
+    }
+    let tokenHeader: string | null = null;
+    if (this.cfg.lanToken) {
+      tokenHeader = lanTokenIn(req.headers, this.cfg.lanToken);
+      if (!tokenHeader) {
+        this.refuse(res, req, 401, "refused, this proxy needs its LAN token (Proxy-Authorization: Bearer <token>).");
+        return;
+      }
     }
     const id = ++this.seq;
     const t0 = now();
     const counted = this.safe(() => isInference(req.method, req.url)) === true;
-    if (counted) this.safe(() => observer.start(id, tagsFrom(req.headers, this.cfg.defaults), t0));
+    if (counted) this.safe(() => observer.start(id, tagsFrom(req.headers, this.cfg.defaults, this.cfg.trustTagHeaders === true), t0));
 
     let done = false;
     let meter: ResponseMeter | null = null;
@@ -206,7 +241,7 @@ export class LocalProxy {
     try {
       upstream = send({
         protocol: this.target.protocol, hostname: this.target.hostname.replace(/^\[|\]$/g, ""), port: this.target.port || undefined,
-        method: req.method, path: `${this.basePath}${req.url ?? "/"}`, headers: forwardHeaders(req.headers, this.target),
+        method: req.method, path: `${this.basePath}${req.url ?? "/"}`, headers: forwardHeaders(req.headers, this.target, tokenHeader === "authorization"),
       });
     } catch (e) {
       req.resume();
@@ -265,6 +300,13 @@ export class LocalProxy {
     req.pipe(upstream);
   }
 
+  private refuse(res: ServerResponse, req: IncomingMessage, status: number, why: string): void {
+    const body = JSON.stringify({ error: { message: `aispendbook local proxy: ${why}` } });
+    res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+    res.end(body);
+    req.resume();
+  }
+
   private badGateway(res: ServerResponse, e: unknown): void {
     try {
       if (res.headersSent || res.destroyed) {
@@ -295,6 +337,13 @@ export function loopbackHostHeader(host: string | undefined): boolean {
   if (!host) return false;
   const m = /^\[([^\]]+)\](?::\d+)?$/.exec(host) ?? /^([^:]+)(?::\d+)?$/.exec(host);
   return !!m && isLoopback(m[1]!);
+}
+
+/** True for a Host header naming one of `allowed` (lowercase names or addresses), with or without a port. */
+export function allowedHostHeader(host: string | undefined, allowed: ReadonlySet<string> | undefined): boolean {
+  if (!host || !allowed?.size) return false;
+  const m = /^\[([^\]]+)\](?::\d+)?$/.exec(host) ?? /^([^:]+)(?::\d+)?$/.exec(host);
+  return !!m && allowed.has(m[1]!.toLowerCase());
 }
 
 export function isLoopback(host: string): boolean {

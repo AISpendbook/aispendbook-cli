@@ -10,6 +10,7 @@ import { join } from "node:path";
 
 import { LOCAL } from "../config.js";
 import type { MinuteRow } from "./busy.js";
+import { newInstallId } from "./machine.js";
 
 /** The proxy's sign of life, written every LOCAL.heartbeatIntervalMs while it runs. */
 export interface LocalHeartbeat {
@@ -40,6 +41,8 @@ export interface LocalStore {
   prune(nowMs: number): Promise<void>;
   loadSyncState(): Promise<LocalSyncState>;
   saveSyncState(s: LocalSyncState): Promise<void>;
+  /** A random id for this install, created on first use and kept (./machine.ts hashes it per deployment). */
+  installId(): Promise<string>;
 }
 
 export function retentionStart(nowMs: number): number {
@@ -68,12 +71,29 @@ export class NodeLocalStore implements LocalStore {
   private readonly rowsPath: string;
   private readonly beatsPath: string;
   private readonly statePath: string;
+  private readonly installPath: string;
 
   constructor(stateDir: string) {
     this.dir = join(stateDir, LOCAL.dirName);
     this.rowsPath = join(this.dir, LOCAL.minutesFileName);
     this.beatsPath = join(this.dir, LOCAL.heartbeatsFileName);
     this.statePath = join(this.dir, LOCAL.syncStateFileName);
+    this.installPath = join(this.dir, LOCAL.installIdFileName);
+  }
+
+  async installId(): Promise<string> {
+    const existing = (await this.read(this.installPath)).trim();
+    if (/^[0-9a-f]{32}$/.test(existing)) return existing;
+    await this.ensureDir();
+    const id = newInstallId();
+    try {
+      await fsp.writeFile(this.installPath, `${id}\n`, { mode: 0o600, flag: "wx" });
+      return id;
+    } catch {
+      // Another process wrote it first: use theirs.
+      const again = (await this.read(this.installPath)).trim();
+      return /^[0-9a-f]{32}$/.test(again) ? again : id;
+    }
   }
 
   private async ensureDir(): Promise<void> {
@@ -150,6 +170,11 @@ export class MemoryLocalStore implements LocalStore {
   rows: MinuteRow[] = [];
   beats: LocalHeartbeat[] = [];
   state: LocalSyncState = { lastMinute: {} };
+  install = "0123456789abcdef0123456789abcdef";
+
+  async installId(): Promise<string> {
+    return this.install;
+  }
 
   async appendRows(rows: MinuteRow[]): Promise<void> {
     this.rows.push(...structuredClone(rows));

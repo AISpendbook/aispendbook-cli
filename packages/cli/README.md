@@ -97,9 +97,34 @@ aispendbook logout
 `login` opens your browser to sign in to AI Spendbook (OAuth 2.1 with PKCE; the authorization server
 and resource come from the API's `/.well-known` metadata; the CLI registers itself as a client and
 receives the code on `http://127.0.0.1:<random port>/callback`, as RFC 8252 describes). It asks for
-`workspace.read` and `spend.write`. The tokens are kept in `auth.json` in the state directory with
-file mode 0600 and refreshed when they expire. `whoami` shows the workspace, account and role.
-`logout` revokes the sign-in and deletes the file. Adding usage needs the admin or owner role.
+`workspace.read` and `spend.write`. The tokens are kept in the OS keychain where there is one (the
+macOS login keychain through `security`, or `secret-tool` on Linux when it is installed), else in
+`auth.json` in the state directory with file mode 0600, and `login` says which. A token file from an
+older version moves into the keychain on first use. Tokens are refreshed when they expire. `whoami`
+shows the workspace, account and role. `logout` revokes the sign-in and removes the tokens. Adding
+usage needs the admin or owner role.
+
+## key
+
+```sh
+aispendbook key save < key.txt      # or: AISPENDBOOK_INGESTION_KEY=afk_... aispendbook key save
+aispendbook key status
+aispendbook key clear
+```
+
+Saves an ingestion key in the OS keychain (else a 0600 file in the state directory, and it says so).
+The key is read from stdin or `AISPENDBOOK_INGESTION_KEY`, never from the command line. `sync`,
+`local sync`, `local proxy --sync-every` and `local forward` use it when no `--key` or
+`AISPENDBOOK_INGESTION_KEY` is given. `--key afk_...` still works everywhere but prints a warning:
+it shows in `ps` and in your shell history.
+
+For a machine that only measures a local model server, make **one key per machine** in Settings, API
+keys, with access "Capacity agent" for that machine's deployment: it can only send capacity samples and
+heartbeats for that deployment, never spend, and can have an expiry date. A forwarder gets a
+"Forwarder" key for its one connection (the `push` scope). A leaked key then writes nothing else.
+
+On macOS the secret is given to `security -i` on stdin, as hex (`add-generic-password -U -X`), so it is
+never on a command line; on Linux `secret-tool store` reads it from stdin.
 
 ## sync
 
@@ -248,16 +273,18 @@ AI Spendbook workspace connector, which reads what was synced.
 ## Local and self-hosted models
 
 `aispendbook local` measures the model servers on your own machine: Ollama, llama.cpp
-`llama-server`, vLLM, SGLang and (best effort) LM Studio. Everything is measured on the machine and
-stays there unless you sync it. No account is needed to measure or report.
+`llama-server`, MLX `mlx_lm.server`, vLLM, SGLang and (best effort) LM Studio. Everything is measured
+on the machine and stays there unless you sync it. No account is needed to measure or report.
 
 ```sh
-aispendbook local                       # what runs here: runtime, loaded models and sizes, RAM, engine metrics
+aispendbook local                       # what runs here: runtime, loaded models, parallel slots, RAM, engine metrics
 aispendbook local proxy                 # measure Ollama: point your app at http://127.0.0.1:11435
 aispendbook local report                # busy share, tokens, failures and the busiest hour, last 24 hours
 aispendbook local check                 # is a model server open to your network?
 aispendbook local sync --deployment ID --dry-run   # the exact JSON a sync would send
-aispendbook local forward --engine vllm --connection ID --key afk_...   # send vLLM /metrics to its connection
+aispendbook local sync --deployment ID --to-file capacity.json   # no outbound connection: write a file
+aispendbook local forward --engine vllm --connection ID     # send vLLM's metrics to its connection
+aispendbook local proxy install-service --deployment ID --sync-every 5m   # run the proxy under launchd/systemd
 ```
 
 ### local (status)
@@ -268,22 +295,36 @@ Looks on 127.0.0.1 at each project's documented default port, and at every `--ur
 | --- | --- | --- |
 | Ollama | 11434 | `/api/version`, `/api/ps` (loaded models, size, size on GPU, unload time), `/api/tags` (local models, parameter size, quantization). Ollama has no metrics endpoint; token counts come from the proxy. |
 | llama.cpp `llama-server` | 9931 (its `--port` default) and 8080 (the port its Docker examples set) | `/metrics` when started with `--metrics` (`llamacpp:` prompt and generated tokens and seconds, requests processing and deferred), `/v1/models` (model size), `/props` (parallel slots). |
+| MLX `mlx_lm.server` | 8080 (its default) | `/v1/models`, which lists every locally available model (not only the loaded one), so no model is shown as loaded. Recognised by that list's shape (`object` "model", `created`, no `owned_by`) and labelled "not confirmed". |
 | vLLM | 8000 | `/metrics` (`vllm:` requests running and waiting, KV cache usage, prompt and generated tokens), `/v1/models`. |
 | SGLang | 30000 | `/metrics` when started with `--enable-metrics` (`sglang:` running and queued requests, token usage, tokens), `/v1/models`. |
 | LM Studio | 1234 (the port its API examples use) | `/v1/models` and `/api/v0/models` (loaded or not). Model sizes are not exposed. |
 
 Ports no project documents are not guessed: pass `--url http://127.0.0.1:PORT`. A server that answers
 none of the endpoints above is named after the runtime whose default port it uses, and the output says
-so. Engine counters are totals since the server started; `--interval 30` reads them twice, 30 seconds
+so; on 8080, which two runtimes use, it names both. A model is shown as loaded only when the server
+says so (Ollama `/api/ps`, LM Studio's state, the one model llama-server, vLLM and SGLang serve).
+
+Parallel slots are read where the runtime serves them (llama-server `/props` `total_slots`). Ollama
+(`OLLAMA_NUM_PARALLEL`; unset, MLX on Metal picks from memory and other backends use 1, per
+https://docs.ollama.com/faq), vLLM (`--max-num-seqs`), SGLang (`--max-running-requests`), LM Studio and
+`mlx_lm.server` do not report it over HTTP, and the output says so and where it is set. Enter it on the
+deployment: the planner uses it to tell a full machine from a busy one.
+
+Engine counters are totals since the server started; `--interval 30` reads them twice, 30 seconds
 apart, and shows what was served per second (a measurement of the load, not of what the machine can
-serve). Total RAM is read from the operating system. On a Mac, the GPU memory limit is neither read nor
-changed. Only GET requests are sent, to this machine only.
+serve). Total RAM is read from the operating system. On a Mac, `sysctl -n iogpu.wired_limit_mb` is
+read (no root needed, read only; 0 means not set, so macOS uses its own default) and shown; the CLI
+never changes it. Only GET requests are sent, to this machine only.
 
 ### local proxy
 
 ```sh
 aispendbook local proxy --target http://127.0.0.1:11434 --listen 127.0.0.1:11435 \
-  [--class internal] [--tenant team-a] [--priority 1] [--deployment ID] [--sync-every 5m]
+  [--class internal] [--tenant team-a] [--priority 1] [--trust-tag-headers] [--deployment ID] [--sync-every 5m]
+  [--allow-lan [--allow-host NAME ...]]
+aispendbook local proxy install-service [the same flags]
+aispendbook local proxy uninstall-service
 ```
 
 A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point your app at the
@@ -295,13 +336,18 @@ A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point y
   parallel requests are not double-counted), requests, failures (no response, cut off, or HTTP 5xx),
   client errors (4xx), tokens in, cached and out as the server reported them, the most requests in
   flight at once, model load time (Ollama `load_duration`, the cost of cold starts), time to the first
-  byte of streamed responses, and Ollama's time per output token. Token counts come from Ollama's
-  `prompt_eval_count`, `prompt_eval_cached_count` and `eval_count`, and from OpenAI-compatible `usage`
-  objects. Streamed OpenAI-compatible requests only carry usage when the client sets
-  `stream_options: {"include_usage": true}`; without it the request is counted with "no token counts".
-- **Tags.** Per request, the `X-Spendbook-Class`, `X-Spendbook-Tenant` and `X-Spendbook-Priority`
-  headers, else `--class`, `--tenant` and `--priority`. Every `X-Spendbook-*` header is removed before
-  the request is forwarded. To tag by port, run one proxy per port with its own `--class`. The class
+  byte of streamed responses, Ollama's time per output token and its prompt processing time
+  (`prompt_eval_duration`). Token counts come from Ollama's `prompt_eval_count`,
+  `prompt_eval_cached_count` and `eval_count`, and from OpenAI-compatible `usage` objects. Streamed
+  OpenAI-compatible requests only carry usage when the client sets `stream_options: {"include_usage": true}`;
+  without it the request is counted with "no token counts", and a synced minute that had such a request
+  says `"not_reported": ["input_tokens", "output_tokens"]`, so the workspace reads its tokens as unknown,
+  never as zero.
+- **Tags.** `--class`, `--tenant` and `--priority` apply to every request on the proxy's port, so a
+  client cannot claim another team's tenant: for chargeback per team, run one proxy port per team.
+  `--trust-tag-headers` reads the `X-Spendbook-Class`, `X-Spendbook-Tenant` and `X-Spendbook-Priority`
+  headers per request instead (use it only behind a gateway you trust: any client can set a header).
+  Every `X-Spendbook-*` header is removed before the request is forwarded, trusted or not. The class
   name `unclassed` is refused: the server uses it for untagged traffic.
 - **Never stored or sent:** prompt and response text. The proxy reads only numbers out of JSON,
   newline-delimited JSON and event-stream responses with a status below 400, in memory, after each
@@ -309,18 +355,50 @@ A pass-through proxy in front of Ollama or any OpenAI-compatible server. Point y
   like one (letters, digits and `. : / @ + - _`), and a model given as a file path is cut to its file
   name. A count no response could carry is treated as unknown.
 - **Loopback only.** It listens on 127.0.0.1 and refuses a request whose `Host` is not a loopback
-  name, so a web page cannot reach your model through it. Another listen address needs `--allow-lan`,
-  which prints a warning: anyone on the network could then use the model without authentication.
-- **Fails open.** A parsing error never touches a response. If the server is down, the client gets a
-  502 with a JSON error and the proxy keeps serving. **If the proxy is stopped or crashes, point your
-  app back at the server directly** (for Ollama, `http://127.0.0.1:11434`).
+  name, so a web page cannot reach your model through it (DNS rebinding).
+- **On the LAN.** Another listen address needs `--allow-lan`, and then every request must carry the
+  proxy's LAN token: `Proxy-Authorization: Bearer <token>`, or `Authorization: Bearer <token>` when the
+  server needs no key of its own (that header is then removed before forwarding). It is compared in
+  constant time; a request without it gets 401. The token comes from `AISPENDBOOK_LAN_TOKEN`, or the OS
+  keychain, or is generated (24 random bytes), saved there and printed once. `--lan-token` works but
+  warns (it shows in `ps`). The `Host` header must name loopback, one of this machine's IPv4 addresses,
+  the listen address, or a name given with `--allow-host` (a Tailscale or `.local` name); anything else
+  gets 403.
+- **Metering never breaks a response.** A parsing or recording error never touches a response. If the
+  server is down, the client gets a 502 with a JSON error and the proxy keeps serving. **The proxy itself
+  is not fail-open:** if its process stops, clients get "connection refused" until it is back. Run it as
+  a service (below) and give your client the server itself as a fallback, for example with LiteLLM's
+  ordered fallbacks (https://docs.litellm.ai/docs/proxy/reliability):
+
+  ```yaml
+  model_list:
+    - model_name: local-gemma
+      litellm_params: {model: openai/gemma3:12b, api_base: "http://127.0.0.1:11435/v1"}   # measured
+    - model_name: local-gemma-direct
+      litellm_params: {model: openai/gemma3:12b, api_base: "http://127.0.0.1:11434/v1"}   # the server
+  router_settings:
+    fallbacks: [{"local-gemma": ["local-gemma-direct"]}]
+  ```
+
+  Requests that fall back are served but not measured.
+- **As a service.** `local proxy install-service [flags]` writes a launchd agent
+  (`~/Library/LaunchAgents/com.aispendbook.local-proxy.plist`, `RunAtLoad` and `KeepAlive`, loaded with
+  `launchctl bootstrap gui/<uid>`) on macOS, or a systemd user unit
+  (`~/.config/systemd/user/aispendbook-local-proxy.service`, `Restart=always`, enabled with
+  `systemctl --user enable --now`) on Linux, running `local proxy` with the same flags at login and
+  restarting it when it stops. A user unit stops at logout unless lingering is on
+  (`loginctl enable-linger`). No secret is written into the service file: `--key` and `--lan-token` are
+  refused, `--sync-every` needs a key saved with `aispendbook key save` (or a sign-in), and with
+  `--allow-lan` the install keeps the LAN token in the keychain and prints it once.
+  `local proxy uninstall-service` stops and removes it. The log goes to `~/.aispendbook/local/proxy.log`.
 - **Uptime.** Every 30 seconds the proxy writes a heartbeat with whether the server answered a
   read-only check (`/api/ps` for Ollama, else `/v1/models`) and which models were loaded. Minutes
   without a heartbeat are minutes the proxy was not running; the report treats them as unknown.
 
-Measurements are kept in `~/.aispendbook/local/` (`minutes.jsonl`, `heartbeats.jsonl`), in a
-directory readable by you only with files written 0600, for 30 days. With two proxies in front of the
-same server, each measures its own traffic; their busy time is added and capped at 60 seconds a minute.
+Measurements are kept in `~/.aispendbook/local/` (`minutes.jsonl`, `heartbeats.jsonl`, and
+`install-id`, a random id the machine id is derived from), in a directory readable by you only with
+files written 0600, for 30 days. With two proxies in front of the same server, each measures its own
+traffic; their busy time is added and capped at 60 seconds a minute.
 
 ### local report
 
@@ -330,7 +408,7 @@ aispendbook local report [--since 24h|7d|2026-12-01] [--by hour|minute] [--targe
 
 Per server: how long the proxy ran, whether the server answered, requests, failures, tokens in and
 out, busy time and busy share (of the minutes the proxy was running), most requests at once, model
-load time, the busiest hour, a table per hour or minute, and a breakdown by class and tenant, where
+load time, prompt processing time and its tokens per second (Ollama), the busiest hour, a table per hour or minute, and a breakdown by class and tenant, where
 each one's busy seconds are its share of the machine's busy time (each busy second is split among the
 requests in flight), so they add up to the total. It is what was served, not what the machine can
 serve. Reads local files only.
@@ -338,15 +416,25 @@ serve. Reads local files only.
 ### local sync
 
 ```sh
-aispendbook local sync --deployment ID [--target URL] [--since 24h] [--dry-run] [--key afk_...] [--api URL]
+aispendbook local sync --deployment ID [--target URL] [--since 24h] [--dry-run] [--api URL] [--to-file PATH]
 ```
 
 Sends per-minute capacity samples to `POST {api}/api/v1/ingest/capacity` (`{"samples": [...]}`, at
 most 2,000 per request) and the last heartbeat to `POST {api}/api/v1/ingest/capacity/heartbeat`, for
-the deployment whose id you copy from the Infrastructure page. It uses the same credential as `sync`:
-the browser sign-in or an ingestion key; nothing is sent anonymously. The server keeps one sample per
-deployment, minute and class and a resend replaces it, so syncing again never counts twice; each sync
-starts 10 minutes before the last minute it sent. Minutes the proxy ran with no requests are sent as
+the deployment whose id you copy from the Infrastructure page. It uses a saved key (`aispendbook key
+save`), `AISPENDBOOK_INGESTION_KEY`, `--key`, or the browser sign-in; nothing is sent anonymously.
+
+Every sample and heartbeat carries `machine`: `m_` and the first 24 hex characters of SHA-256 of a
+random install id (kept in `~/.aispendbook/local/install-id`) and the deployment id. It is stable for
+this install and deployment, differs per deployment, and names no host, user or address. The server
+keeps one sample per deployment, minute, class and machine, so the machines of one deployment add up
+(busy share is their mean, concurrency their sum) instead of overwriting each other, and a resend
+replaces, so syncing again never counts twice; each sync starts 10 minutes before the last minute it
+sent. Measure each machine once: do not run the proxy and the engine forwarder against the same engine
+on one deployment, or its traffic counts twice.
+
+The server accepts samples and heartbeats dated at most 3 days back (`capacity_backdate_days`), so a
+leaked key cannot rewrite weeks of measured uptime: sync at least that often, or use `--to-file`. Minutes the proxy ran with no requests are sent as
 idle minutes, so an idle machine is told apart from a silent one. The minute in progress waits for
 the next sync. `--dry-run` prints the exact JSON and sends nothing. `local proxy --sync-every 5m
 --deployment ID` sends while the proxy runs.
@@ -357,10 +445,41 @@ checks that none of it appears in the payload and that the payload has exactly t
 fields: `deployment_id`, `minute`, `source`, `state`, `busy_seconds`, `requests`, `failed_requests`,
 `input_tokens`, `output_tokens`, `cached_input_tokens`, `max_concurrency`, `queue_depth_max`,
 `kv_cache_usage_max`, `ttft_p50_ms`, `ttft_p90_ms`, `tpot_p90_ms`, `model_load_seconds`, `model`,
-`service_class`, `tenant`, `priority`. Heartbeat fields: `deployment_id`, `at`, `agent_version`,
-`runtime`, `models_loaded`. With several tenants (or priorities, or models) in one minute and class,
+`service_class`, `tenant`, `priority`, `not_reported`, `machine`. Heartbeat fields: `deployment_id`,
+`at`, `agent_version`, `runtime`, `models_loaded`, `machine`. With several tenants (or priorities, or models) in one minute and class,
 the sample carries none of them, since the server keeps one sample per minute and class; the local
 report keeps the per-tenant figures.
+
+#### --to-file: no outbound connection
+
+`aispendbook local sync --deployment ID --to-file PATH` writes what a sync would send to a new file
+(mode 0600; an existing file is never overwritten) and sends nothing; no key or sign-in is needed.
+Carry the file to a connected machine and an admin imports it in the workspace, which checks the
+digest and accepts samples back to the retention (35 days), not only the 3-day agent window. The next
+export starts where the last one ended (with the same 10-minute overlap, which the import replaces).
+`--dry-run` prints the digest without writing. The file is one JSON object, exactly:
+
+```json
+{
+  "format": "aispendbook.capacity.v1",
+  "created_at": "2026-12-18T14:05:00Z",
+  "deployment_id": "ID",
+  "samples": [ { "deployment_id": "ID", "minute": "2026-12-18T14:04:00Z", "...": "every sample field above" } ],
+  "heartbeats": [ { "deployment_id": "ID", "at": "2026-12-18T14:04:31Z", "agent_version": "0.3.0",
+                    "runtime": "ollama", "models_loaded": ["gemma3:12b"], "machine": "m_..." } ],
+  "sha256": "<64 lowercase hex characters>"
+}
+```
+
+- `format` is always `aispendbook.capacity.v1`; `created_at` is ISO 8601 UTC, seconds, `Z`.
+- `samples` are `CapacitySampleInput` objects, the same fields and values as the wire format above.
+- `heartbeats` are `HeartbeatInput` objects: the last local heartbeat of each minute in the window, so
+  the import can rebuild which minutes the proxy was alive.
+- `sha256` is the lowercase hex SHA-256 of the UTF-8 canonical JSON of the object without the `sha256`
+  field. Canonical: keys sorted at every level, separators `,` and `:` with no spaces, non-ASCII
+  characters as they are (not `\u` escaped). In Python:
+  `hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()`.
+  A test recomputes it both in JavaScript and with Python's `json.dumps`.
 
 ### local check
 
@@ -379,7 +498,7 @@ check cannot see it. Exits 1 when a server is open to the network. IPv6 is not c
 
 ```sh
 aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID [--url http://127.0.0.1:PORT/metrics]
-                          [--every 60s] [--dry-run] [--key afk_...] [--api URL] [--allow-lan]
+                          [--every 60s] [--dry-run] [--api URL] [--allow-lan]
 ```
 
 Sends a GPU inference engine's own Prometheus metrics to the workspace, without exposing the engine.
@@ -387,20 +506,23 @@ First create the deployment on the Infrastructure page, then add a vLLM, SGLang 
 connection for it with delivery set to push; `--connection` is that connection's id.
 
 Every `--every` (default 60s, from 10s to 120s) the forwarder reads `/metrics` on this machine (GET
-only) and posts the text unchanged, with the time it was read, to
+only), keeps only what the server reads (below), and posts it with the time it was read to
 `POST {api}/api/v1/ingest/push/{connection}`:
 
 ```json
-{"snapshots": [{"at": "2026-12-18T12:00:00.000Z", "text": "# TYPE vllm:prompt_tokens_total counter\n..."}]}
+{"snapshots": [{"at": "2026-12-18T12:00:00.000Z", "text": "vllm:prompt_tokens_total{engine=\"0\",model_name=\"qwen3-8b\"} 1234.0\n..."}]}
 ```
 
 A read that fails (no answer, or an HTTP error) is sent as `{"at": "...", "up": false}`, so the server
-counts that minute as down. The server turns each pair of snapshots into a minute sample (tokens,
+counts that minute as down. A gap with no posts (the forwarder stopped) is no data, not downtime. The server turns each pair of snapshots into a minute sample (tokens,
 requests, latency percentiles, running and waiting requests, KV cache use, and busy time where the
 engine reports it), so snapshots must be at most 150 seconds apart; that is why `--every` stops at 120s.
 
-- **Credential:** your sign-in (`aispendbook login`, as a workspace admin) or an ingestion key
-  (`--key afk_...` or `AISPENDBOOK_INGESTION_KEY`). Nothing is sent anonymously.
+- **Credential:** an ingestion key with the `push` scope (best: a "Forwarder" key for this one
+  connection, saved with `aispendbook key save`), `AISPENDBOOK_INGESTION_KEY`, or your sign-in as a
+  workspace admin. Nothing is sent anonymously.
+- **Replicas:** one forwarder and one connection per engine replica. Each connection's samples carry
+  its id as the machine, so the replicas of one deployment add up.
 - **Where it reads:** `--url` defaults to the engine's default port on 127.0.0.1 (vLLM 8000, SGLang
   30000, llama-server 9931) with path `/metrics`. A URL that is not loopback is refused unless you pass
   `--allow-lan`, which prints a warning. Turn metrics on first where they are off: SGLang
@@ -411,9 +533,27 @@ engine reports it), so snapshots must be at most 150 seconds apart; that is why 
   5xx are retried with backoff; snapshots wait in memory (up to 64 MiB, oldest dropped first) until the
   API answers. The server skips a snapshot it already has, so a resend never counts twice. A batch the
   server refuses (422) is dropped with a message; a wrong key, connection or plan (401, 402, 403, 404,
-  409) stops the forwarder with exit code 1. A text over 2,000,000 bytes is not sent.
-- **What is sent:** the metrics text and the read times, nothing else. Engine metrics hold counts,
-  timings and model names, never prompt or response text.
+  409) stops the forwarder with exit code 1. A filtered text over 2,000,000 bytes is not sent.
+- **What is sent, exactly:** only the sample lines of the metric families in
+  `src/local/engine-metrics.ts` (`ENGINE_METRIC_FAMILIES`, one list that a server test checks against
+  the metrics the workspace reads), with their labels, and the read times. Comment lines and every other
+  family (LoRA adapter info, cache configuration, process and runtime metrics) stay on the machine. A
+  label value that looks like a file path is cut to its file name (vLLM names the model after its
+  `--model` path when `--served-model-name` is not set:
+  https://docs.vllm.ai/en/latest/cli/serve.html); the workspace applies the same rule. Families sent:
+  - vLLM: `vllm:prompt_tokens_total`, `prompt_tokens_cached_total`, `prefix_cache_hits_total`,
+    `gpu_prefix_cache_hits_total`, `generation_tokens_total`, `request_success_total`,
+    `num_preemptions_total`, `num_requests_running`, `num_requests_waiting`, `kv_cache_usage_perc`,
+    `gpu_cache_usage_perc`, and the histograms `time_to_first_token_seconds`,
+    `request_time_per_output_token_seconds`, `inter_token_latency_seconds`, `time_per_output_token_seconds`.
+  - SGLang: `sglang:prompt_tokens_total`, `cached_tokens_total`, `generation_tokens_total`,
+    `num_requests_total`, `num_retracted_requests_total`, `scheduler_idle_seconds_total`,
+    `forward_execution_seconds_total`, `num_running_reqs`, `num_queue_reqs`, `token_usage`, and the
+    histograms `time_to_first_token_seconds`, `request_time_per_output_token_seconds`,
+    `inter_token_latency_seconds`.
+  - llama.cpp: `llamacpp:prompt_tokens_total`, `prompt_tokens_cached_total`, `tokens_predicted_total`,
+    `prompt_seconds_total`, `tokens_predicted_seconds_total`, `n_decode_total`, `requests_processing`,
+    `requests_deferred`, `kv_cache_usage_ratio`, `n_busy_slots_per_decode`.
 - `--dry-run` reads once, prints the exact request and sends nothing (no key needed). Stop with Ctrl-C.
 
 ## Interactive view
@@ -440,7 +580,8 @@ example a fast mode) are priced at the standard rate and counted in the report's
 
 | Setting | Flag | Environment | Default |
 | --- | --- | --- | --- |
-| Ingestion key (instead of `login`) | `--key` | `AISPENDBOOK_INGESTION_KEY` | none |
+| Ingestion key (instead of `login`) | `--key` (warns), or `aispendbook key save` | `AISPENDBOOK_INGESTION_KEY` | none |
+| LAN token for `local proxy --allow-lan` | `--lan-token` (warns) | `AISPENDBOOK_LAN_TOKEN` | generated, kept in the keychain |
 | API base URL | `--api` | `AISPENDBOOK_API` | `https://www.aispendbook.com` |
 | State directory (sign-in, sync state, imports, skill install time, markers) | | `AISPENDBOOK_HOME` | `~/.aispendbook` |
 | Skills directory | `--dir` | | `~/.claude/skills` |
@@ -457,6 +598,8 @@ example a fast mode) are priced at the standard rate and counted in the report's
 | How often `local forward` reads `/metrics` | `--every` | | 60s |
 | Model server behind the proxy | `--target` | | `http://127.0.0.1:11434` |
 | Proxy listen address | `--listen` | | `127.0.0.1:11435` |
+| Proxy tags from request headers | `--trust-tag-headers` | | off |
+| Extra Host names accepted with `--allow-lan` | `--allow-host` | | none |
 
 All defaults live in `src/config.ts`.
 

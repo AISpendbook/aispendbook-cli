@@ -127,14 +127,16 @@ describe("local status command", () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  it("prints runtime, models, sizes and RAM, and never the GPU limit", async () => {
+  it("prints runtime, models, sizes and RAM, and only reads the GPU limit", async () => {
     const { deps, out } = makeDeps({ local: fakeLocal({ http: new FakeHttp(ollamaRoutes) }) });
     expect(await runCli(["local"], deps)).toBe(0);
     const t = out.join("\n");
     expect(t).toMatch(/32\.0 GB RAM/);
     expect(t).toMatch(/Ollama at http:\/\/127\.0\.0\.1:11434, version 0\.13\.0/);
     expect(t).toMatch(/gemma3:12b {2}12\.2B, Q4_K_M, 8\.4 GB/);
-    expect(t).toMatch(/GPU memory limit is not read or changed/);
+    expect(t).toMatch(/iogpu\.wired_limit_mb could not be read/);
+    expect(t).toMatch(/never changes the GPU limit/);
+    expect(t).toMatch(/Parallel slots: not reported by Ollama's API.*OLLAMA_NUM_PARALLEL/);
     expect(t).toMatch(/Nothing was sent anywhere/);
   });
 
@@ -182,5 +184,50 @@ describe("local status command", () => {
     const { deps: d2, err } = makeDeps({ local: fakeLocal() });
     expect(await runCli(["local", "nope"], d2)).toBe(2);
     expect(err.join("\n")).toMatch(/Unknown local command/);
+  });
+});
+
+describe("MLX, loaded models, parallel slots and the GPU wired limit", () => {
+  it("mlx_lm.server on 8080 is named MLX, not llama-server, and its model list is not called loaded", async () => {
+    const b = "http://127.0.0.1:8080";
+    const r = await probeServer(new FakeHttp({
+      [`${b}/v1/models`]: { body: '{"object":"list","data":[{"id":"mlx-community/Qwen3-8B-4bit","object":"model","created":1766000000},{"id":"mlx-community/gemma-3-4b","object":"model","created":1766000000}]}' },
+      [`${b}/health`]: { body: '{"status":"ok"}' },
+    }), b);
+    expect(r.runtime).toBe("mlx");
+    expect(r.identifiedBy).toMatch(/not confirmed/);
+    expect(r.models.map((m) => m.loaded)).toEqual([null, null]);
+    expect(r.slotsNote).toMatch(/not reported by mlx_lm\.server/);
+  });
+
+  it("an unidentified server on 8080 names both runtimes that use the port", async () => {
+    const b = "http://127.0.0.1:8080";
+    const r = await probeServer(new FakeHttp({ [`${b}/v1/models`]: { body: "{\"data\":[]}" } }), b);
+    expect(r.runtime).toBeNull();
+    expect(r.notes.join(" ")).toMatch(/llama\.cpp llama-server and MLX mlx_lm\.server/);
+  });
+
+  it("llama-server reports its slots and its one loaded model", async () => {
+    const b = "http://127.0.0.1:9931";
+    const r = await probeServer(new FakeHttp({
+      [`${b}/v1/models`]: { body: '{"data":[{"id":"qwen3-8b.gguf","owned_by":"llamacpp"}]}' },
+      [`${b}/props`]: { body: '{"total_slots":4}' },
+    }), b);
+    expect([r.runtime, r.slots]).toEqual(["llama.cpp", 4]);
+    expect(r.models[0]!.loaded).toBe(true);
+  });
+
+  it("prints the macOS wired GPU limit read with sysctl", async () => {
+    class Mac extends FakeSystem {
+      async gpuWiredLimitMb() {
+        return 49_152;
+      }
+    }
+    const { deps, out } = makeDeps({ local: fakeLocal({ http: new FakeHttp(ollamaRoutes), system: new Mac() }) });
+    expect(await runCli(["local"], deps)).toBe(0);
+    expect(out.join("\n")).toMatch(/iogpu\.wired_limit_mb is 49,152 MB/);
+    const { deps: d2, out: o2 } = makeDeps({ local: fakeLocal({ http: new FakeHttp(ollamaRoutes), system: new Mac() }) });
+    expect(await runCli(["local", "--json"], d2)).toBe(0);
+    expect(JSON.parse(o2.join("\n")).system.gpu_wired_limit_mb).toBe(49_152);
   });
 });

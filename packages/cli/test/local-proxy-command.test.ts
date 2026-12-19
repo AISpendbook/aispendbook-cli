@@ -48,7 +48,8 @@ describe("local proxy command", () => {
     const run = runCli(["local", "proxy", "--target", up.url, "--listen", "127.0.0.1:0", "--class", "internal", "--deployment", "dep_1", "--sync-every", "5m", "--key", "afk_test"], deps);
     const line = await until(() => out.find((l) => l.startsWith("Proxy listening")));
     expect(line).toMatch(/forwarding to http:\/\/127\.0\.0\.1:\d+ \(ollama\)/);
-    expect(out.join("\n")).toMatch(/If the proxy stops, point it back at/);
+    expect(out.join("\n")).toMatch(/list http:\/\/127\.0\.0\.1:\d+ as its fallback/);
+    expect(out.join("\n")).toMatch(/tag headers are ignored/);
     const port = /http:\/\/127\.0\.0\.1:(\d+),/.exec(line)![1];
     const r = await send(`http://127.0.0.1:${port}`, { path: "/api/chat", body: '{"messages":[]}' });
     expect(JSON.parse(r.body.toString()).message.content).toBe("hello");
@@ -71,18 +72,20 @@ describe("local proxy command", () => {
     expect(err.join("\n")).toMatch(/not a loopback address.*--allow-lan/);
   });
 
-  it("warns loudly with --allow-lan", async () => {
+  it("with --allow-lan requires a token, generated, saved and printed once", async () => {
     const up = await ollama();
     const local = fakeLocal({ http: realNet.http, nowMs: () => Date.now() });
-    const { deps, err } = makeDeps({ local });
-    expect(await runCli(["local", "proxy", "--target", up.url, "--listen", "0.0.0.0:0", "--allow-lan"], deps)).toBe(0);
-    expect(err.join("\n")).toMatch(/^WARNING: listening on 0\.0\.0\.0, not loopback/m);
+    const { deps, err, out } = makeDeps({ local });
+    expect(await runCli(["local", "proxy", "--target", up.url, "--listen", "0.0.0.0:0", "--allow-lan", "--allow-host", "mac-mini.tailnet.ts.net"], deps)).toBe(0);
+    expect(err.join("\n")).toMatch(/every request needs the LAN token.*mac-mini\.tailnet\.ts\.net/);
+    expect(out.join("\n")).toMatch(/LAN token \(shown once; kept in .*\): [A-Za-z0-9_-]{32}/);
   });
 
   it("checks flags before starting", async () => {
     const cases: [string[], RegExp][] = [
       [["--sync-every", "5m"], /needs --deployment/],
-      [["--sync-every", "5m", "--deployment", "d"], /needs a sign-in/],
+      [["--sync-every", "5m", "--deployment", "d"], /needs an ingestion key/],
+      [["--lan-token", "abcdefghijklmnopq"], /--allow-lan only/],
       [["--sync-every", "10s", "--deployment", "d"], /at least 1m/],
       [["--key", "afk_x"], /--sync-every only/],
       [["--priority", "high"], /--priority must be a whole number/],

@@ -40,6 +40,8 @@ export interface ResponseCounts {
   loadMs: number | null;
   /** Ollama eval_duration / eval_count, in milliseconds per output token. */
   tpotMs: number | null;
+  /** Ollama prompt_eval_duration (prompt processing, "prefill"), in milliseconds. */
+  prefillMs?: number | null;
   model: string | null;
 }
 
@@ -75,12 +77,14 @@ function rawCounts(value: unknown): ResponseCounts | null {
     const evalNs = count(o.eval_duration);
     const loadNs = count(o.load_duration);
     const loadMs = loadNs === null ? null : loadNs / NS_PER_MS;
+    const prefillNs = count(o.prompt_eval_duration);
     return {
       inputTokens: count(o.prompt_eval_count) ?? 0,
       outputTokens: evalCount ?? 0,
       cachedInputTokens: count(o.prompt_eval_cached_count),
       loadMs: loadMs !== null && loadMs <= MAX_LOAD_MS ? loadMs : null,
       tpotMs: evalCount && evalNs !== null ? evalNs / evalCount / NS_PER_MS : null,
+      prefillMs: prefillNs === null ? null : prefillNs / NS_PER_MS,
       model,
     };
   }
@@ -114,7 +118,9 @@ function merge(a: ResponseCounts | null, b: ResponseCounts): ResponseCounts {
   if (!a) return b;
   return {
     inputTokens: b.inputTokens ?? a.inputTokens, outputTokens: b.outputTokens ?? a.outputTokens,
-    cachedInputTokens: b.cachedInputTokens ?? a.cachedInputTokens, loadMs: b.loadMs ?? a.loadMs, tpotMs: b.tpotMs ?? a.tpotMs, model: b.model ?? a.model,
+    cachedInputTokens: b.cachedInputTokens ?? a.cachedInputTokens, loadMs: b.loadMs ?? a.loadMs, tpotMs: b.tpotMs ?? a.tpotMs,
+    model: b.model ?? a.model,
+    ...((b.prefillMs ?? a.prefillMs) !== undefined ? { prefillMs: b.prefillMs ?? a.prefillMs } : {}),
   };
 }
 

@@ -15,10 +15,13 @@ export const CAPACITY_SAMPLE_FIELDS = [
   "deployment_id", "minute", "source", "state", "busy_seconds", "requests", "failed_requests",
   "input_tokens", "output_tokens", "cached_input_tokens", "max_concurrency", "queue_depth_max",
   "kv_cache_usage_max", "ttft_p50_ms", "ttft_p90_ms", "tpot_p90_ms", "model_load_seconds", "model",
-  "service_class", "tenant", "priority",
+  "service_class", "tenant", "priority", "not_reported", "machine",
 ] as const;
 
-export const HEARTBEAT_FIELDS = ["deployment_id", "at", "agent_version", "runtime", "models_loaded"] as const;
+export const HEARTBEAT_FIELDS = ["deployment_id", "at", "agent_version", "runtime", "models_loaded", "machine"] as const;
+
+/** Counts a sample can say it does not know (then its 0 means unknown, never zero). */
+export const UNKNOWN_TOKENS = ["input_tokens", "output_tokens"] as const;
 
 export const CAPACITY_BODY_FIELDS = ["samples"] as const;
 
@@ -76,6 +79,10 @@ export interface CapacitySample {
   service_class: string | null;
   tenant: string | null;
   priority: number | null;
+  /** Counts whose 0 means unknown: input and output tokens when a streamed response carried no usage. */
+  not_reported: (typeof UNKNOWN_TOKENS)[number][];
+  /** This machine: a hashed id, stable per install and deployment (./machine.ts). */
+  machine: string | null;
 }
 
 export interface Heartbeat {
@@ -84,6 +91,7 @@ export interface Heartbeat {
   agent_version: string | null;
   runtime: string | null;
   models_loaded: string[];
+  machine: string | null;
 }
 
 /** What each sent field means, printed by `aispendbook local fields`. */
@@ -106,9 +114,11 @@ export const FIELD_NOTES: Record<(typeof CAPACITY_SAMPLE_FIELDS)[number] | (type
   tpot_p90_ms: "90th percentile of Ollama eval_duration / eval_count, in milliseconds per output token",
   model_load_seconds: "model load time in the minute (Ollama load_duration), the cost of cold starts",
   model: "the model name the server reported (a file path cut to its file name), when the minute served exactly one model",
-  service_class: "the class tag (--class or the X-Spendbook-Class header), or null",
-  tenant: "the tenant tag (--tenant or X-Spendbook-Tenant) when the minute and class had exactly one, else null",
-  priority: "the priority tag (--priority or X-Spendbook-Priority) when the minute and class had exactly one, else null",
+  service_class: "the class tag (--class, or the X-Spendbook-Class header with --trust-tag-headers), or null",
+  tenant: "the tenant tag (--tenant, or X-Spendbook-Tenant with --trust-tag-headers) when the minute and class had exactly one, else null",
+  priority: "the priority tag (--priority, or X-Spendbook-Priority with --trust-tag-headers) when the minute and class had exactly one, else null",
+  not_reported: "[\"input_tokens\", \"output_tokens\"] when some request of the minute and class came back without token counts (a streamed OpenAI-compatible response without stream_options.include_usage), so its token figures are unknown, not zero; else []",
+  machine: "this machine: SHA-256 of a random id kept in the state directory and the deployment id, cut to 24 hex characters; it names no host, user or address and differs per deployment",
   at: "time of the proxy's last local heartbeat",
   agent_version: "this CLI's version",
   runtime: "ollama, llama.cpp, vllm, sglang or lmstudio when identified, else null",

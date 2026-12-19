@@ -22,6 +22,8 @@ const VLLM_TEXT = [
   'vllm:num_requests_running{model_name="meta-llama/Llama-3.1-8B-Instruct"} 2.0',
   "",
 ].join("\n");
+/** What is sent of VLLM_TEXT: its sample lines (comment lines stay on the machine). */
+const VLLM_SENT = `${VLLM_TEXT.split("\n").filter((l) => l && !l.startsWith("#")).join("\n")}\n`;
 
 /** Returns each scripted result once, then the last one forever. */
 class ScriptedPoster implements ComparisonPoster {
@@ -91,23 +93,47 @@ async function until<T>(f: () => T | undefined, ms = 3000): Promise<T> {
 }
 
 describe("readSnapshot", () => {
-  it("keeps the text exactly and stamps the read time", async () => {
-    const r = await readSnapshot(new FakeHttp({ [URL_]: { body: VLLM_TEXT } }), URL_, () => Date.parse("2026-12-18T12:00:05Z"));
-    expect(r).toEqual({ snapshot: { at: "2026-12-18T12:00:05.000Z", text: VLLM_TEXT }, problem: null, status: 200 });
+  it("keeps only the sample lines the server reads and stamps the read time", async () => {
+    const r = await readSnapshot(new FakeHttp({ [URL_]: { body: VLLM_TEXT } }), URL_, () => Date.parse("2026-12-18T12:00:05Z"), "vllm");
+    const samples = VLLM_TEXT.split("\n").filter((l) => l && !l.startsWith("#")).join("\n") + "\n";
+    expect(r).toEqual({ snapshot: { at: "2026-12-18T12:00:05.000Z", text: samples }, problem: null, status: 200 });
+  });
+
+  it("drops other metric families and cuts model paths in labels to file names", async () => {
+    const raw = [
+      ...VLLM_TEXT.split("\n"),
+      'vllm:lora_requests_info{max_lora="4",running_lora_adapters="acme-merger-matter-2231",waiting_lora_adapters=""} 1.0',
+      'python_gc_objects_collected_total{generation="0"} 123.0',
+      'vllm:cache_config_info{block_size="16",num_gpu_blocks="9000"} 1.0',
+      'vllm:generation_tokens_total{model_name="/Users/jane.doe/models/qwen3-8b",engine="0"} 9.0',
+      'vllm:time_to_first_token_seconds_bucket{model_name="q",le="0.5"} 3.0',
+      'vllm:time_to_first_token_seconds_count{model_name="q"} 3.0',
+      'process_resident_memory_bytes 1e9',
+    ].join("\n");
+    const r = await readSnapshot(new FakeHttp({ [URL_]: { body: raw } }), URL_, () => 0, "vllm");
+    const text = (r.snapshot as { text: string }).text;
+    for (const gone of ["lora", "acme-merger", "python_gc", "cache_config", "jane.doe", "/Users", "process_resident", "# HELP"]) expect(text).not.toContain(gone);
+    expect(text).toContain('vllm:generation_tokens_total{model_name="qwen3-8b",engine="0"} 9.0');
+    expect(text).toContain('vllm:time_to_first_token_seconds_bucket{model_name="q",le="0.5"} 3.0');
+    expect(text).toContain("vllm:time_to_first_token_seconds_count");
   });
 
   it("sends a failed read as up: false (no answer, or an HTTP error)", async () => {
-    const none = await readSnapshot(new FakeHttp(), URL_, () => 0);
+    const none = await readSnapshot(new FakeHttp(), URL_, () => 0, "vllm");
     expect(none.snapshot).toEqual({ at: "1970-01-01T00:00:00.000Z", up: false });
-    const err = await readSnapshot(new FakeHttp({ [URL_]: { status: 503, body: "busy" } }), URL_, () => 0);
+    const err = await readSnapshot(new FakeHttp({ [URL_]: { status: 503, body: "busy" } }), URL_, () => 0, "vllm");
     expect(err).toMatchObject({ snapshot: { up: false }, problem: "HTTP 503" });
     expect(Object.keys(err.snapshot!)).toEqual(["at", "up"]);
   });
 
-  it("does not send a text larger than the API accepts", async () => {
-    const r = await readSnapshot(new FakeHttp({ [URL_]: { body: "vllm:x 1\n", truncated: true } }), URL_, () => 0);
+  it("does not send a text cut off while reading, or one larger than the API accepts", async () => {
+    const r = await readSnapshot(new FakeHttp({ [URL_]: { body: "vllm:x 1\n", truncated: true } }), URL_, () => 0, "vllm");
     expect(r.snapshot).toBeNull();
-    expect(r.problem).toMatch(/over 2000000 bytes/);
+    expect(r.problem).toMatch(/not read/);
+    const big = Array.from({ length: 40_000 }, (_, i) => `vllm:num_requests_running{model_name="m${i}",engine="${"e".repeat(30)}"} 1.0`).join("\n");
+    const r2 = await readSnapshot(new FakeHttp({ [URL_]: { body: big } }), URL_, () => 0, "vllm");
+    expect(r2.snapshot).toBeNull();
+    expect(r2.problem).toMatch(/over 2000000 bytes/);
   });
 });
 
@@ -147,7 +173,7 @@ describe("Forwarder", () => {
     expect(Object.keys(c.body as object)).toEqual(["snapshots"]);
     const snaps = (c.body as { snapshots: Snapshot[] }).snapshots;
     expect(snaps).toHaveLength(2);
-    for (const s of snaps) expect(s).toEqual({ at: expect.stringMatching(/^2026-12-18T12:0\d:00\.000Z$/), text: VLLM_TEXT });
+    for (const s of snaps) expect(s).toEqual({ at: expect.stringMatching(/^2026-12-18T12:0\d:00\.000Z$/), text: VLLM_SENT });
     expect(f.queue.length).toBe(0);
     expect(f.stats).toMatchObject({ reads: 2, snapshotsSent: 2, posts: 1, samplesWritten: 1 });
   });
@@ -227,7 +253,7 @@ describe("aispendbook local forward", () => {
       expect(Object.keys(c.body as object)).toEqual(["snapshots"]);
     }
     const snaps = api.calls.flatMap((c) => (c.body as { snapshots: Snapshot[] }).snapshots);
-    expect(snaps.slice(0, 2).map((s) => ("text" in s ? s.text : null))).toEqual([VLLM_TEXT, VLLM_TEXT]);
+    expect(snaps.slice(0, 2).map((s) => ("text" in s ? s.text : null))).toEqual([VLLM_SENT, VLLM_SENT]);
     expect(snaps[2]).toEqual({ at: expect.any(String), up: false });
     expect(err.join("\n")).toMatch(/no answer \(sent as a failed read\)/);
     expect(out.join("\n")).toMatch(/Posted 3 snapshot\(s\) in 3 request\(s\); the server wrote 3 minute sample\(s\)/);
@@ -251,7 +277,7 @@ describe("aispendbook local forward", () => {
     const text = out.join("\n");
     expect(text).toMatch(/POST https:\/\/www\.aispendbook\.com\/api\/v1\/ingest\/push\/conn_1/);
     const body = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
-    expect(body).toEqual({ snapshots: [{ at: expect.any(String), text: VLLM_TEXT }] });
+    expect(body).toEqual({ snapshots: [{ at: expect.any(String), text: VLLM_SENT }] });
     expect(text).toMatch(/Nothing was sent \(--dry-run\)/);
     expect(poster.calls).toHaveLength(0);
   });

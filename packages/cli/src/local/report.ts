@@ -55,6 +55,9 @@ export interface ServerSummary {
   busy_share: number | null;
   max_concurrency: number;
   model_load_seconds: number;
+  /** Ollama prompt processing (prompt_eval_duration) and the prompt tokens it covered; 0 when not reported. */
+  prefill_seconds: number;
+  prefill_tokens: number;
   ttft_p90_ms_max: number | null;
   busiest_hours: PeriodRow[];
   periods: PeriodRow[];
@@ -137,7 +140,7 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
     minutes_in_window: Math.ceil((o.nowMs - o.sinceMs) / MINUTE_MS), minutes_observed: observed.size,
     minutes_server_answering: hb.size ? [...hb.values()].filter((e) => e.up > 0).length : null, minutes_server_not_answering: notAnswering,
     requests: 0, failed_requests: 0, client_errors: 0, without_counts: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0,
-    busy_seconds: secs(busyMs), busy_share: share(busyMs, observed.size), max_concurrency: maxConc, model_load_seconds: 0, ttft_p90_ms_max: null,
+    busy_seconds: secs(busyMs), busy_share: share(busyMs, observed.size), max_concurrency: maxConc, model_load_seconds: 0, prefill_seconds: 0, prefill_tokens: 0, ttft_p90_ms_max: null,
     busiest_hours: [], periods: [], classes: [],
   };
   const byClass = new Map<string, ClassSummary & { tenantMap: Map<string, TenantStats> }>();
@@ -150,6 +153,8 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
     s.output_tokens += c.output_tokens;
     s.cached_input_tokens += c.cached_input_tokens;
     s.model_load_seconds += c.model_load_ms / 1000;
+    s.prefill_seconds += (c.prefill_ms ?? 0) / 1000;
+    s.prefill_tokens += c.prefill_tokens ?? 0;
     if (c.ttft_p90_ms !== null) s.ttft_p90_ms_max = Math.max(s.ttft_p90_ms_max ?? 0, c.ttft_p90_ms);
     for (const p of [period(c.minute), hour(c.minute)]) {
       p.requests += c.requests;
@@ -168,6 +173,7 @@ function summarize(target: string, rows: MinuteRow[], beats: LocalHeartbeat[], o
     for (const [t, v] of Object.entries(c.tenants)) k.tenantMap.set(t, addTenant(k.tenantMap.get(t), v));
   }
   s.model_load_seconds = Math.round(s.model_load_seconds * 1000) / 1000;
+  s.prefill_seconds = Math.round(s.prefill_seconds * 1000) / 1000;
   const finish = (p: PeriodRow) => {
     p.busy_seconds = Math.round(p.busy_seconds * 1000) / 1000;
     p.busy_share = share(p.busy_seconds * 1000, p.minutes_observed);
@@ -217,6 +223,7 @@ export function formatLocalReport(r: LocalReport): string {
       ["Busy", `${secsText(s.busy_seconds)}, ${pct(s.busy_share)} of the minutes the proxy was running`],
       ["Max concurrency", n(s.max_concurrency)],
       ["Model load time", `${s.model_load_seconds.toFixed(1)} s (cold starts)`],
+      ["Prompt processing", s.prefill_seconds ? `${s.prefill_seconds.toFixed(1)} s for ${n(s.prefill_tokens)} prompt tokens (${n(Math.round(s.prefill_tokens / s.prefill_seconds))} tokens/s while processing; Ollama prompt_eval_duration)` : "not reported (Ollama's native API reports it)"],
       ["Time to first byte p90", s.ttft_p90_ms_max === null ? "n/a (no streamed requests)" : `${n(s.ttft_p90_ms_max)} ms (largest minute)`],
     ];
     const w = Math.max(...lines.map((l) => l[0].length));

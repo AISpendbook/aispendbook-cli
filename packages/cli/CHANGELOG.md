@@ -2,15 +2,34 @@
 
 ## 0.3.0
 
+- `local sync` and the proxy's heartbeats carry a hashed machine id, so several machines on one
+  deployment add up instead of overwriting each other. A minute with a response without token counts
+  sends `not_reported: ["input_tokens", "output_tokens"]` (unknown, not zero).
+- `local sync --to-file PATH`: writes the samples and heartbeats, with a SHA-256 digest, for an admin
+  import on a site with no outbound connection (format `aispendbook.capacity.v1`, in the README).
+- `local forward` sends only the metric families the server reads, with model paths in labels cut to
+  file names; comment lines and other metrics stay on the machine.
+- `local proxy`: tags come from `--class`, `--tenant` and `--priority` unless `--trust-tag-headers`;
+  `--allow-lan` requires a LAN token on every request and checks `Host` against this machine's
+  addresses and `--allow-host`; `install-service` and `uninstall-service` run it under launchd or
+  systemd. The docs no longer call the proxy process fail-open.
+- `local` (status): `mlx_lm.server` is recognised; only models the server says are loaded are shown as
+  loaded; parallel slots are reported where the runtime serves them, and where they are set otherwise;
+  macOS `sysctl iogpu.wired_limit_mb` is read and shown. The proxy records Ollama's prompt processing time.
+- Keys and sign-in tokens go to the OS keychain (macOS `security`, Linux `secret-tool`), else a 0600
+  file, and the CLI says which. `aispendbook key save|clear|status`. `--key` on the command line warns.
+- `aispendbook rate-card push --gateway litellm|langfuse`: writes a rate card price to a gateway on your
+  network, matching LiteLLM deployments by `model_info.id`; dry run first; gateway keys from the environment only.
 - `aispendbook local` (and `local status`): finds Ollama, llama.cpp `llama-server`, vLLM, SGLang and
   LM Studio on 127.0.0.1 at their documented default ports (or `--url`) and shows the runtime, loaded
   models with their sizes, engine metrics where the server exposes them (`--interval` for the change
   per second) and the machine's RAM. Read-only.
 - `aispendbook local proxy`: a pass-through proxy in front of Ollama or any OpenAI-compatible server.
-  Streams unbuffered, listens on loopback only (`--allow-lan` to change, with a warning), refuses
-  non-loopback `Host` headers, fails open, and records per minute busy time (at least one request in
+  Streams unbuffered, listens on loopback only (`--allow-lan` with a LAN token, see above), refuses
+  non-loopback `Host` headers, and records per minute busy time (at least one request in
   flight), requests, failures, tokens in and out, most requests at once and model load time, with
-  class, tenant and priority tags from `X-Spendbook-*` headers (removed before forwarding) or flags.
+  class, tenant and priority tags from flags (or `X-Spendbook-*` headers with `--trust-tag-headers`;
+  removed before forwarding).
   Prompts and responses are never stored or sent.
 - `aispendbook local report`: per-hour or per-minute busy share, tokens, failures, concurrency,
   proxy uptime and the busiest hour, from local files only (`~/.aispendbook/local`, 0600, 30 days).
@@ -24,7 +43,8 @@
 - `aispendbook local forward --engine vllm|sglang|llama_cpp --connection ID`: reads the engine's
   Prometheus `/metrics` on this machine every `--every` (default 60s) and posts the text unchanged to
   `POST /api/v1/ingest/push/{connection}` as `{"snapshots": [{"at", "text"}]}`, or `{"at", "up": false}`
-  when a read fails. Ingestion key only (the push endpoint does not take a sign-in). Loopback URLs only
+  when a read fails. An ingestion key (best limited to the push scope and one connection) or an admin
+  sign-in. Loopback URLs only
   unless `--allow-lan`; up to 30 snapshots per post; snapshots wait in memory and are retried with
   backoff on network errors, 429 and 5xx; a wrong key or connection stops it. `--dry-run` prints the
   exact body.

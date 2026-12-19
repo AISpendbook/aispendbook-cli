@@ -7,13 +7,16 @@
  * Endpoints and the resource come from discovery (RFC 9728, RFC 8414); the client registers itself
  * (RFC 7591) once per server. Scopes: workspace.read and spend.write.
  *
- * The tokens are kept in <state dir>/auth.json, readable by the user only (0600). The access token is
- * refreshed with the refresh token when it is about to expire (refresh tokens rotate on use).
+ * The tokens are kept in the OS keychain where there is one (./secrets.ts: macOS keychain, or
+ * secret-tool on Linux), else in <state dir>/auth.json, readable by the user only (0600); the CLI says
+ * which. A token file left from an older version is moved into the keychain on first use. The access
+ * token is refreshed with the refresh token when it is about to expire (refresh tokens rotate on use).
  */
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 
 import { DEFAULTS } from "./config.js";
+import { SECRET_ACCOUNTS, type KeychainOrFile } from "./secrets.js";
 import type { Clock, FileSystem, HttpClient } from "./types.js";
 import { cmd } from "./command.js";
 
@@ -65,6 +68,58 @@ export class FileAuthStore implements AuthStore {
     if (!(await this.load())) return false;
     await this.fs.removeFile(this.path);
     return true;
+  }
+}
+
+/** The tokens in the OS keychain, else in the 0600 file (FileAuthStore), which an older version used. */
+export class SecretAuthStore implements AuthStore {
+  private saved: string;
+
+  constructor(private readonly secrets: () => Promise<KeychainOrFile>, private readonly legacy: FileAuthStore) {
+    this.saved = legacy.path;
+  }
+
+  /** Where the tokens were last saved, in words. */
+  get path(): string {
+    return this.saved;
+  }
+
+  private static parse(text: string | null): StoredAuth | null {
+    if (!text) return null;
+    try {
+      const a = JSON.parse(text) as StoredAuth;
+      return typeof a.accessToken === "string" && typeof a.apiBase === "string" ? a : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async load(): Promise<StoredAuth | null> {
+    const s = await this.secrets();
+    if (!s.primary) return this.legacy.load();
+    const stored = SecretAuthStore.parse(await s.primary.get(SECRET_ACCOUNTS.auth));
+    if (stored) return stored;
+    const old = await this.legacy.load();
+    if (old && (await s.primary.set(SECRET_ACCOUNTS.auth, JSON.stringify(old)))) await this.legacy.clear();
+    return old;
+  }
+
+  async save(auth: StoredAuth): Promise<void> {
+    const s = await this.secrets();
+    if (s.primary && (await s.primary.set(SECRET_ACCOUNTS.auth, JSON.stringify(auth)))) {
+      await this.legacy.clear();
+      this.saved = s.primary.where;
+      return;
+    }
+    await this.legacy.save(auth);
+    this.saved = `${this.legacy.path}, readable by you only (${s.primary ? "the OS keychain refused it" : "no OS keychain found on this machine"})`;
+  }
+
+  async clear(): Promise<boolean> {
+    const s = await this.secrets();
+    const k = s.primary ? await s.primary.delete(SECRET_ACCOUNTS.auth) : false;
+    const f = await this.legacy.clear();
+    return k || f;
   }
 }
 

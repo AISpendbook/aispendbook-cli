@@ -33,7 +33,7 @@ describe("Ollama native responses", () => {
       JSON.stringify(final),
     ].join("\n") + "\n";
     const c = meter("application/x-ndjson", bytes(stream, 7));
-    expect(c).toEqual({ inputTokens: 26, outputTokens: 290, cachedInputTokens: 10, loadMs: 2000, tpotMs: 4_709_213_000 / 290 / 1e6, model: "gemma3:4b" });
+    expect(c).toEqual({ inputTokens: 26, outputTokens: 290, cachedInputTokens: 10, loadMs: 2000, tpotMs: 4_709_213_000 / 290 / 1e6, model: "gemma3:4b", prefillMs: 325.953 }); // prompt_eval_duration, recorded
   });
 
   it("reads a non-streamed /api/chat object", () => {

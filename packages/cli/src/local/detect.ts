@@ -5,13 +5,22 @@
  *
  * Identification, in order: `GET /api/version` answering {"version"} is Ollama; `GET /metrics` with
  * llamacpp:, vllm: or sglang: metric names names the engine; `GET /v1/models` with owned_by "llamacpp"
- * is llama-server with metrics off; `GET /api/v0/models` with a `state` per model is LM Studio. A server
- * that answers none of these is named after the runtime whose documented default port it uses, and
- * says so ("by its default port"), or left unnamed.
+ * is llama-server with metrics off; `GET /api/v0/models` with a `state` per model is LM Studio;
+ * `GET /v1/models` whose entries are exactly mlx_lm.server's shape (object "model", a numeric created, no
+ * owned_by) is taken as mlx_lm.server (the server does not name itself, so this says "not confirmed"). A server that answers none of these is
+ * named after the runtime whose documented default port it uses, and says so ("by its default port");
+ * a port two runtimes document (8080) names both.
+ *
+ * Loaded models: only what the server says is loaded is listed as loaded: Ollama's /api/ps, LM Studio's
+ * state "loaded", and the one model llama-server, vLLM and SGLang serve. Other /v1/models lists (MLX
+ * lists every locally available model) are shown as "loaded or not: not reported".
+ *
+ * Parallel slots: llama-server's /props total_slots; every other runtime gets its slotsNote (./runtimes.ts).
+ * macOS: `sysctl -n iogpu.wired_limit_mb` (read-only, no root) is shown, the most memory the GPU may wire.
  */
 import { LOCAL } from "../config.js";
 import { maxMetric, parsePrometheus, sumMetric, type PromSample } from "./prometheus.js";
-import { defaultPorts, runtimeByPort, runtimeInfo, type RuntimeId } from "./runtimes.js";
+import { defaultPorts, runtimeByPort, runtimeInfo, runtimesByPort, type RuntimeId } from "./runtimes.js";
 
 export interface HttpGetResult {
   status: number;
@@ -35,6 +44,8 @@ export interface SystemInfo {
   cpuCount(): number;
   /** Non-internal IPv4 addresses of this machine's network interfaces. */
   ipv4Addresses(): { iface: string; address: string }[];
+  /** macOS: sysctl iogpu.wired_limit_mb (0 means not set); null elsewhere or when it cannot be read. */
+  gpuWiredLimitMb?(): Promise<number | null>;
 }
 
 export interface ModelInfo {
@@ -67,6 +78,8 @@ export interface ServerReport {
   identifiedBy: string | null;
   version: string | null;
   slots: number | null;
+  /** Where the parallel slot count is set, when the server does not report it. */
+  slotsNote: string | null;
   models: ModelInfo[];
   metricsAvailable: boolean;
   metrics: MetricValue[];
@@ -151,18 +164,22 @@ function metricValues(runtime: "llama.cpp" | "vllm" | "sglang", samples: PromSam
   return out;
 }
 
-function openAiModels(body: unknown): ModelInfo[] {
+/** /v1/models entries; `loaded` is null (not reported) unless the runtime serves only what it has loaded. */
+function openAiModels(body: unknown, servesLoaded: boolean): ModelInfo[] {
   return list(obj(body)?.data).map((m) => {
     const o = obj(m) ?? {};
     const meta = obj(o.meta);
-    return { name: str(o.id) ?? "?", loaded: true, sizeBytes: num(meta?.size), vramBytes: null, parameterSize: null, quantization: null, expiresAt: null };
+    return { name: str(o.id) ?? "?", loaded: servesLoaded ? true : null, sizeBytes: num(meta?.size), vramBytes: null, parameterSize: null, quantization: null, expiresAt: null };
   });
 }
+
+/** Runtimes whose /v1/models lists the model they have loaded and serve (one server, one model). */
+const SERVES_LOADED: ReadonlySet<RuntimeId> = new Set(["llama.cpp", "vllm", "sglang"]);
 
 /** Probes one base URL and reads what its server exposes. */
 export async function probeServer(http: LocalHttp, base: string): Promise<ServerReport> {
   const r: ServerReport = {
-    url: base, reachable: false, runtime: null, identifiedBy: null, version: null, slots: null, models: [],
+    url: base, reachable: false, runtime: null, identifiedBy: null, version: null, slots: null, slotsNote: null, models: [],
     metricsAvailable: false, metrics: [], rates: null, notes: [],
   };
   const get = (path: string) => http.get(`${base}${path}`, LIMITS());
@@ -195,11 +212,23 @@ export async function probeServer(http: LocalHttp, base: string): Promise<Server
   if (models) r.reachable = true;
   const modelsBody = json(models);
   if (modelsBody) {
-    r.models = openAiModels(modelsBody);
-    const owner = str(obj(list(obj(modelsBody)?.data)[0])?.owned_by);
+    const entries = list(obj(modelsBody)?.data);
+    const owner = str(obj(entries[0])?.owned_by);
     if (!r.runtime && owner === "llamacpp") {
       r.runtime = "llama.cpp";
       r.identifiedBy = "GET /v1/models (owned_by llamacpp)";
+    }
+    r.models = openAiModels(modelsBody, r.runtime !== null && SERVES_LOADED.has(r.runtime));
+    const mlxShape = (m: unknown) => {
+      const o = obj(m);
+      return !!o && !("owned_by" in o) && o.object === "model" && typeof o.created === "number";
+    };
+    if (!r.runtime && entries.length && entries.every(mlxShape)) {
+      const lm = await get("/api/v0/models");
+      if (!lm || lm.status !== 200) {
+        r.runtime = "mlx";
+        r.identifiedBy = "GET /v1/models (entries without owned_by, the shape mlx_lm.server returns; not confirmed by the server)";
+      }
     }
   }
 
@@ -228,9 +257,12 @@ export async function probeServer(http: LocalHttp, base: string): Promise<Server
   if (!r.reachable) return r;
   if (!r.runtime) {
     const byPort = runtimeByPort(portOf(base));
+    const several = runtimesByPort(portOf(base));
     if (byPort) {
       r.runtime = byPort.id;
       r.identifiedBy = `its default port ${portOf(base)} (not confirmed by the server)`;
+    } else if (several.length > 1) {
+      r.notes.push(`Runtime not identified: port ${portOf(base)} is the default of ${several.map((x) => x.name).join(" and ")}, and the server did not say which it is.`);
     } else {
       r.notes.push("Runtime not identified: it answers HTTP but none of the documented runtime endpoints.");
     }
@@ -239,6 +271,7 @@ export async function probeServer(http: LocalHttp, base: string): Promise<Server
     const info = runtimeInfo(r.runtime);
     if (!r.metricsAvailable && info.metricsHint) r.notes.push(info.metricsHint);
     r.notes.push(info.measurement + ".");
+    if (r.slots === null) r.slotsNote = info.slotsNote;
   }
   if (r.runtime === "lmstudio") r.notes.push("LM Studio is read on a best-effort basis: model sizes are not exposed by its API.");
   return r;
@@ -263,6 +296,7 @@ async function readOllama(get: (p: string) => Promise<HttpGetResult | null>, r: 
   });
   r.models = [...loaded, ...local];
   r.notes.push(`${runtimeInfo("ollama").measurement}.`);
+  r.slotsNote = runtimeInfo("ollama").slotsNote;
 }
 
 /** The servers to look at: every --url, else every documented default port on this machine. */
@@ -293,14 +327,21 @@ export async function addRates(http: LocalHttp, reports: ServerReport[], seconds
 
 const GB = 1024 ** 3;
 const gb = (b: number) => `${(b / GB).toFixed(1)} GB`;
+const n0 = (v: number) => v.toLocaleString("en-US");
 const fmt = (n: number) => (Number.isInteger(n) ? n.toLocaleString("en-US") : n.toLocaleString("en-US", { maximumFractionDigits: 3 }));
 
-export function formatStatus(reports: ServerReport[], sys: SystemInfo, opts: { urlsGiven: boolean }): string {
+export function formatStatus(reports: ServerReport[], sys: SystemInfo, opts: { urlsGiven: boolean; wiredLimitMb?: number | null }): string {
   const out: string[] = [];
   const total = sys.totalMemBytes();
   out.push(`This machine: ${sys.platform()} ${sys.arch()}${sys.cpuModel() ? `, ${sys.cpuModel()}` : ""}, ${sys.cpuCount()} CPU threads, ${gb(total)} RAM.`);
   if (sys.platform() === "darwin") {
-    out.push("On Apple Silicon the GPU uses part of this RAM; the GPU memory limit is not read or changed by this tool.");
+    const w = opts.wiredLimitMb;
+    out.push(w === undefined || w === null
+      ? "On Apple Silicon the GPU uses part of this RAM; sysctl iogpu.wired_limit_mb could not be read."
+      : w === 0
+        ? "On Apple Silicon the GPU uses part of this RAM. sysctl iogpu.wired_limit_mb is 0: not set, so macOS uses its own default GPU limit (not read here)."
+        : `On Apple Silicon the GPU uses part of this RAM. sysctl iogpu.wired_limit_mb is ${n0(w)} MB: the most memory the GPU may wire (${((w * 1024 ** 2 / total) * 100).toFixed(0)}% of RAM).`);
+    out.push("Read only: this tool never changes the GPU limit.");
   }
   out.push("");
   if (!reports.length) {
@@ -315,7 +356,8 @@ export function formatStatus(reports: ServerReport[], sys: SystemInfo, opts: { u
     }
     const name = r.runtime ? runtimeInfo(r.runtime).name : "Unidentified server";
     out.push(`${name} at ${r.url}${r.version ? `, version ${r.version}` : ""}${r.identifiedBy ? ` (identified by ${r.identifiedBy})` : ""}`);
-    if (r.slots !== null) out.push(`  Parallel slots: ${r.slots}`);
+    if (r.slots !== null) out.push(`  Parallel slots: ${r.slots} (GET /props total_slots)`);
+    else if (r.slotsNote) out.push(`  ${r.slotsNote}`);
     const loaded = r.models.filter((m) => m.loaded === true);
     const other = r.models.filter((m) => m.loaded !== true);
     const line = (m: ModelInfo) => {
@@ -329,7 +371,7 @@ export function formatStatus(reports: ServerReport[], sys: SystemInfo, opts: { u
     const loadedBytes = loaded.reduce((a, m) => a + (m.sizeBytes ?? 0), 0);
     if (loadedBytes && total) out.push(`  Loaded models take ${gb(loadedBytes)}, ${((loadedBytes / total) * 100).toFixed(1)}% of RAM (sizes as the server reports them).`);
     if (other.length) {
-      out.push(`  Available, not loaded${other.some((m) => m.loaded === null) ? " or state unknown" : ""}: ${other.length}`);
+      out.push(`  ${other.every((m) => m.loaded === null) ? "Available (the server does not say which are loaded)" : `Available, not loaded${other.some((m) => m.loaded === null) ? " or state unknown" : ""}`}: ${other.length}`);
       out.push(...other.map(line));
     }
     if (r.metrics.length) {

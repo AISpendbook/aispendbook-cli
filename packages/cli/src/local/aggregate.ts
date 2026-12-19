@@ -42,6 +42,8 @@ export function mergeClassMinutes(rows: ClassMinute[]): MergedClassMinute[] {
     m.busy_ms = Math.min(MINUTE_MS, m.busy_ms + r.busy_ms);
     m.max_concurrency = Math.max(m.max_concurrency, r.max_concurrency);
     m.model_load_ms += r.model_load_ms;
+    m.prefill_ms = (m.prefill_ms ?? 0) + (r.prefill_ms ?? 0);
+    m.prefill_tokens = (m.prefill_tokens ?? 0) + (r.prefill_tokens ?? 0);
     m.ttft_p50_ms = maxOrNull(m.ttft_p50_ms, r.ttft_p50_ms);
     m.ttft_p90_ms = maxOrNull(m.ttft_p90_ms, r.ttft_p90_ms);
     m.tpot_p90_ms = maxOrNull(m.tpot_p90_ms, r.tpot_p90_ms);

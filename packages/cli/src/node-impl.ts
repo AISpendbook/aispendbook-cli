@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import * as zlib from "node:zlib";
 
 import type { BrowserOpener, CallbackReceiver, CallbackResult } from "./auth.js";
-import type { Clock, FileInfo, FileSystem, HttpClient, Output, Sleeper, SqliteReader } from "./types.js";
+import type { Clock, CommandRunner, FileInfo, FileSystem, HttpClient, Output, Sleeper, SqliteReader } from "./types.js";
 
 export class NodeFileSystem implements FileSystem {
   async listFiles(root: string, accept: (name: string) => boolean): Promise<FileInfo[]> {
@@ -174,4 +174,38 @@ export const processOutput: Output = {
   out: (t) => process.stdout.write(t.endsWith("\n") ? t : `${t}\n`),
   err: (t) => process.stderr.write(t.endsWith("\n") ? t : `${t}\n`),
   progress: process.stderr.isTTY ? (t) => process.stderr.write(`\r\u001b[2K${t}`) : undefined,
+};
+
+/** Runs a program directly (no shell), feeding `input` on stdin; null when it cannot be started. */
+export const nodeRunner: CommandRunner = {
+  run(cmd, args, o = {}) {
+    return new Promise((resolve) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"], shell: false });
+      } catch {
+        resolve(null);
+        return;
+      }
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const done = (v: { code: number; stdout: string; stderr: string } | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      };
+      const timer = setTimeout(() => {
+        child.kill();
+        done({ code: -1, stdout, stderr: `${stderr}timed out` });
+      }, o.timeoutMs ?? 10_000);
+      child.stdout?.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+      child.stderr?.on("data", (c: Buffer) => (stderr += c.toString("utf8")));
+      child.on("error", () => done(null));
+      child.on("close", (code) => done({ code: code ?? -1, stdout, stderr }));
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(o.input ?? "");
+    });
+  },
 };

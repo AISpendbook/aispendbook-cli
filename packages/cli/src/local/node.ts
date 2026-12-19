@@ -1,4 +1,5 @@
 /** Node.js implementations of the `aispendbook local` interfaces: HTTP GET, system facts, TCP probe. */
+import { execFile } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect } from "node:net";
@@ -72,6 +73,16 @@ export class NodeSystemInfo implements SystemInfo {
       }
     }
     return out;
+  }
+  /** `sysctl -n iogpu.wired_limit_mb`: read-only, no root needed; macOS only. */
+  gpuWiredLimitMb(): Promise<number | null> {
+    if (platform() !== "darwin") return Promise.resolve(null);
+    return new Promise((resolve) => {
+      execFile("/usr/sbin/sysctl", ["-n", "iogpu.wired_limit_mb"], { timeout: 2_000 }, (err, stdout) => {
+        const v = Number(String(stdout).trim());
+        resolve(err || !Number.isFinite(v) || v < 0 ? null : v);
+      });
+    });
   }
 }
 

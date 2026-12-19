@@ -34,11 +34,24 @@
  *   https://lmstudio.ai/docs/developer/openai-compat
  *   https://lmstudio.ai/docs/developer/rest/endpoints
  *   https://lmstudio.ai/docs/developer/core/authentication
+ * - MLX (mlx_lm.server): starts "on port 8080 of the localhost"; `GET /v1/models` returns "a list of
+ *   locally available models" (not only the loaded one), each with id and created (the source adds
+ *   object "model" and no owned_by); `GET /health`. No parallel setting is documented; the source has
+ *   --decode-concurrency (default 32) and --prompt-concurrency (default 8) for batchable requests, and the
+ *   docs say requests run one at a time with --kv-bits. The parallel setting is not served over HTTP.
+ *   https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md
+ *   https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/server.py (read 2026-12-18)
+ *
+ * Parallel slots (how many requests the runtime serves at once) are read only where the runtime serves
+ * them: llama-server's GET /props total_slots. Ollama sets them with OLLAMA_NUM_PARALLEL on the server
+ * ("When unset or zero, MLX on Metal chooses a conservative default based on available memory", other
+ * backends default to 1; https://docs.ollama.com/faq); vLLM with --max-num-seqs; SGLang with
+ * --max-running-requests; none of them reports the value over HTTP, so `local status` says so.
  *
  * Ports that no project documents are never probed; pass --url for anything else.
  */
 
-export type RuntimeId = "ollama" | "llama.cpp" | "vllm" | "sglang" | "lmstudio";
+export type RuntimeId = "ollama" | "llama.cpp" | "vllm" | "sglang" | "lmstudio" | "mlx";
 
 export interface RuntimePort {
   port: number;
@@ -53,6 +66,8 @@ export interface RuntimeInfo {
   measurement: string;
   /** Shown when the runtime answers but serves no metrics. */
   metricsHint: string | null;
+  /** Where its parallel slot count is set, when the runtime does not serve it over HTTP. */
+  slotsNote: string | null;
   docs: string[];
 }
 
@@ -62,6 +77,7 @@ export const RUNTIMES: readonly RuntimeInfo[] = [
     ports: [{ port: 11434, basis: "Ollama's default (docs.ollama.com/faq)" }],
     measurement: "Ollama has no metrics endpoint. Token counts, timings and busy time come from: aispendbook local proxy",
     metricsHint: null,
+    slotsNote: "Parallel slots: not reported by Ollama's API. They are OLLAMA_NUM_PARALLEL on the server (unset: MLX on Metal picks from memory, other backends use 1; docs.ollama.com/faq). Enter the value on the deployment.",
     docs: ["https://docs.ollama.com/faq", "https://github.com/ollama/ollama/blob/main/docs/api.md"],
   },
   {
@@ -72,6 +88,7 @@ export const RUNTIMES: readonly RuntimeInfo[] = [
     ],
     measurement: "Prometheus /metrics (start llama-server with --metrics), or the proxy for per-request counts",
     metricsHint: "Metrics are off: start llama-server with --metrics (or LLAMA_ARG_ENDPOINT_METRICS=1).",
+    slotsNote: "Parallel slots: GET /props did not answer with total_slots (set with --parallel).",
     docs: ["https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md"],
   },
   {
@@ -79,6 +96,7 @@ export const RUNTIMES: readonly RuntimeInfo[] = [
     ports: [{ port: 8000, basis: "vllm serve --port default" }],
     measurement: "Prometheus /metrics (on by default), or the proxy for per-request counts and tags",
     metricsHint: "No /metrics answer from this server.",
+    slotsNote: "Parallel slots: not reported over HTTP by vLLM. The limit is --max-num-seqs; enter it on the deployment.",
     docs: ["https://docs.vllm.ai/en/latest/usage/metrics.html", "https://docs.vllm.ai/en/latest/design/metrics.html"],
   },
   {
@@ -86,6 +104,7 @@ export const RUNTIMES: readonly RuntimeInfo[] = [
     ports: [{ port: 30000, basis: "SGLang's --port default" }],
     measurement: "Prometheus /metrics (start with --enable-metrics), or the proxy for per-request counts",
     metricsHint: "Metrics are off: start SGLang with --enable-metrics.",
+    slotsNote: "Parallel slots: not reported over HTTP here. The limit is --max-running-requests; enter it on the deployment.",
     docs: ["https://docs.sglang.io/references/production_metrics.html", "https://docs.sglang.io/advanced_features/server_arguments.html"],
   },
   {
@@ -93,7 +112,16 @@ export const RUNTIMES: readonly RuntimeInfo[] = [
     ports: [{ port: 1234, basis: "the port LM Studio's API examples use" }],
     measurement: "No metrics endpoint is documented. Token counts and busy time come from the proxy",
     metricsHint: null,
+    slotsNote: "Parallel slots: not reported by LM Studio's API. Enter the value on the deployment.",
     docs: ["https://lmstudio.ai/docs/developer/openai-compat", "https://lmstudio.ai/docs/developer/rest/endpoints"],
+  },
+  {
+    id: "mlx", name: "MLX mlx_lm.server",
+    ports: [{ port: 8080, basis: "mlx_lm.server's default (SERVER.md)" }],
+    measurement: "mlx_lm.server has no metrics endpoint. Token counts and busy time come from the proxy",
+    metricsHint: null,
+    slotsNote: "Parallel slots: not reported by mlx_lm.server. Its source sets --decode-concurrency (default 32) for batchable requests; with --kv-bits requests run one at a time. Enter the value on the deployment.",
+    docs: ["https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md"],
   },
 ];
 
@@ -103,8 +131,13 @@ export function runtimeInfo(id: RuntimeId): RuntimeInfo {
 
 /** The runtime whose documented default port this is, if exactly one claims it. */
 export function runtimeByPort(port: number): RuntimeInfo | null {
-  const hits = RUNTIMES.filter((r) => r.ports.some((p) => p.port === port));
+  const hits = runtimesByPort(port);
   return hits.length === 1 ? hits[0]! : null;
+}
+
+/** Every runtime whose documented default port this is (8080: llama-server's Docker examples and mlx_lm.server). */
+export function runtimesByPort(port: number): RuntimeInfo[] {
+  return RUNTIMES.filter((r) => r.ports.some((p) => p.port === port));
 }
 
 /** Every documented default port, once. */

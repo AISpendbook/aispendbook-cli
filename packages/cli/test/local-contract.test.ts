@@ -110,8 +110,8 @@ describe("capacity sync payload contract", () => {
       return [...block.matchAll(/^ {4}([a-z_][a-z0-9_]*): /gm)].map((m) => m[1]);
     };
     // Fields the server added for engine metrics, each with a default the proxy's measurements match:
-    // busy_basis "measured", nothing not_reported, preemptions unknown. The proxy leaves them out.
-    const serverDefaults = ["busy_basis", "not_reported", "preemptions"];
+    // busy_basis "measured", preemptions unknown. The proxy leaves them out.
+    const serverDefaults = ["busy_basis", "preemptions"];
     for (const f of serverDefaults) expect(src).toMatch(new RegExp(`^ {4}${f}: [^\n]*= `, "m"));
     expect(fieldsOf("CapacitySampleInput").filter((f) => !serverDefaults.includes(f!))).toEqual([...CAPACITY_SAMPLE_FIELDS]);
     expect(fieldsOf("HeartbeatInput")).toEqual([...HEARTBEAT_FIELDS]);
